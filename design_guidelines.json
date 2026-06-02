@@ -1,0 +1,91 @@
+{
+  "project_context": {
+    "app_type": "hybrid_fullstack",
+    "domain": "Cooking & Recipe Discovery",
+    "audience": "Young people, high school presentation (Atestat)",
+    "language": "Romanian",
+    "theme_archetype": "Archetype 6: Vibrant Play (Light Theme) infused with Food/Organic elements",
+    "vibe": "Approachable, energetic, fun, optimistic, tactile"
+  },
+  "colors": {
+    "background_primary": "#FFFDF7",
+    "background_secondary": "#FFFFFF",
+    "primary_cta": "#FF5722",
+    "primary_cta_hover": "#E64A19",
+    "secondary_action": "#4CAF50",
+    "secondary_action_hover": "#388E3C",
+    "accent": "#FFC107",
+    "text_main": "#2D3142",
+    "text_muted": "#5C617A",
+    "border_color": "#E2E8F0"
+  },
+  "typography": {
+    "heading_font": "Fredoka, sans-serif",
+    "body_font": "Nunito, sans-serif",
+    "heading_weights": [600, 700],
+    "body_weights": [400, 500, 600],
+    "scales": {
+      "h1": "text-4xl sm:text-5xl lg:text-6xl tracking-tight",
+      "h2": "text-2xl sm:text-3xl lg:text-4xl tracking-tight",
+      "h3": "text-xl sm:text-2xl",
+      "body": "text-base leading-relaxed",
+      "small": "text-sm text-muted"
+    }
+  },
+  "spacing_and_layout": {
+    "philosophy": "Generous Spacing Philosophy (p-6 to p-12) to create breathing room. The UI should feel like a playful app, not a dense dashboard.",
+    "grid_system": "Bento Grid approach for dashboard/recommendations. Mobile-first (grid-cols-1).",
+    "container_radius": "rounded-3xl",
+    "card_padding": "p-6 sm:p-8"
+  },
+  "surface_strategies": {
+    "cards": "Flat background (#FFFFFF), rounded-3xl, 1px subtle border (#E2E8F0), soft offset shadow (shadow-[0_8px_30px_rgb(0,0,0,0.06)]) for a tactile, playful feel.",
+    "buttons": "rounded-full (pill shape) for playfulness, bold text, slight lift on hover (-translate-y-1) with increased shadow.",
+    "header": "Crystal Glass style if sticky (bg-white/80 backdrop-blur-xl), clear bottom border."
+  },
+  "components": {
+    "ingredient_chips": "Pill shaped (rounded-full), bg-white, border-2 border-[#4CAF50] text-[#4CAF50]. When selected/active: bg-[#4CAF50] text-white. Include an 'X' icon to remove.",
+    "recipe_card": "Vertical layout. Large top image (h-48 or 60% of card) with rounded-t-3xl. Bold title. Meta tags for time (e.g., '15 min') and match percentage ('90% match').",
+    "inputs": "Oversized, rounded-full, p-4, text-lg, soft internal shadow or simple border. Focus state must ring with primary_cta color.",
+    "icons": "Use 'lucide-react' with strokeWidth={2.5} to match the rounded/playful aesthetic."
+  },
+  "pages_and_features": {
+    "landing_input": "Central hero section with large bold H1 ('Ce ai prin frigider?'). Large search/input bar for ingredients. Display entered ingredients as vibrant chips below.",
+    "recommendations_results": "Bento grid of recipe cards. High quality images. Visual indicator of how many ingredients match.",
+    "recipe_detail": "Immersive hero image. Step-by-step instructions displayed as a vertical timeline or large numbered list (bold, colorful numbers).",
+    "profile_questionnaire": "Playful form cards. Sliders or big selectable buttons for Gender, Age, Weight instead of boring dropdowns.",
+    "saved_history": "Grid view of past recipes. Use a heart icon for favorites.",
+    "auth": "Simple split screen: vibrant food image on one side, clean rounded form on the other."
+  },
+  "media_and_images": {
+    "hero_background": {
+      "url": "https://images.unsplash.com/photo-1556910103-1c02745aae4d?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjA1NzB8MHwxfHNlYXJjaHwzfHx5b3VuZyUyMHBlb3BsZSUyMGNvb2tpbmclMjBmdW58ZW58MHx8fHwxNzgwMzc4NjUxfDA&ixlib=rb-4.1.0&q=85",
+      "description": "Young people cooking and mixing in a kitchen, energetic vibe"
+    },
+    "ingredient_placeholder_1": {
+      "url": "https://images.pexels.com/photos/5436108/pexels-photo-5436108.jpeg",
+      "description": "Colorful flatlay of diverse vegetables"
+    },
+    "ingredient_placeholder_2": {
+      "url": "https://images.unsplash.com/photo-1612362426802-dcc0ccd25f64?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjAzMzV8MHwxfHNlYXJjaHw0fHxmcmVzaCUyMGNvb2tpbmclMjBpbmdyZWRpZW50cyUyMGZsYXRsYXl8ZW58MHx8fHwxNzgwMzc4NjUxfDA&ixlib=rb-4.1.0&q=85",
+      "description": "Fresh carrots and greens flatlay"
+    },
+    "recipe_placeholder_1": {
+      "url": "https://images.pexels.com/photos/36982101/pexels-photo-36982101.jpeg",
+      "description": "Hearty meal with grilled chicken and rice"
+    },
+    "recipe_placeholder_2": {
+      "url": "https://images.unsplash.com/photo-1603073163308-9654c3fb70b5?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjA3MDR8MHwxfHNlYXJjaHwyfHxkZWxpY2lvdXMlMjBjb29rZWQlMjBtZWFsJTIwcGxhdGV8ZW58MHx8fHwxNzgwMzc4NjUxfDA&ixlib=rb-4.1.0&q=85",
+      "description": "Cooked food on white ceramic plate"
+    }
+  },
+  "instructions_to_main_agent": [
+    "Write code in valid React JS (.js/.jsx), NO TypeScript (.tsx).",
+    "Language MUST be Romanian for all UI text, placeholders, and error messages.",
+    "Use standard Tailwind CSS classes. No arbitrary colors if possible, configure tailwind.config.js with the provided hex codes.",
+    "Add 'data-testid' to ALL interactive elements (buttons, inputs, links, forms) in kebab-case based on their role.",
+    "Use framer-motion for playful, bouncy micro-interactions (e.g., hover scaling, chip insertion animations).",
+    "Use Shadcn UI components where appropriate, but heavily customize them (rounded-3xl, remove generic grey Vercel look).",
+    "For icons, use lucide-react."
+  ]
+}
