@@ -1,4 +1,5 @@
-from fastapi import FastAPI, APIRouter, HTTPException, Depends, Response, Header, Query, BackgroundTasks
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, Response, Header, Query, BackgroundTasks, Request
+from fastapi.responses import HTMLResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.responses import RedirectResponse
 from dotenv import load_dotenv
@@ -21,7 +22,10 @@ import bcrypt
 import jwt
 import requests
 
-from emergentintegrations.llm.chat import LlmChat, UserMessage
+from emergentintegrations.llm.chat import LlmChat, UserMessage, ImageContent
+from io import BytesIO
+from PIL import Image, ImageDraw, ImageFont
+import base64
 
 
 ROOT_DIR = Path(__file__).parent
@@ -564,6 +568,8 @@ async def generate_recipes(
         "created_at": now_iso(),
         "recipe_ids": [r.id for r in out],
     })
+    # update streak + stats
+    await _update_user_streak_and_stats(user["id"])
     return GenerateRecipesResponse(generation_id=gen_id, recipes=out)
 
 
@@ -704,6 +710,585 @@ async def public_recipe(share_token: str):
     if not doc:
         raise HTTPException(status_code=404, detail="Rețeta nu a fost găsită sau nu mai e publică")
     return doc
+
+
+# =====================================================
+# STREAK / BADGES / STATS
+# =====================================================
+BADGE_DEFS = [
+    {"id": "first_recipe", "name": "Prima rețetă", "icon": "🌟", "threshold": 1, "kind": "generations"},
+    {"id": "five_recipes", "name": "Bucătar entuziast", "icon": "🥄", "threshold": 5, "kind": "generations"},
+    {"id": "ten_recipes", "name": "Chef de cartier", "icon": "👨‍🍳", "threshold": 10, "kind": "generations"},
+    {"id": "fifty_recipes", "name": "Chef stelat", "icon": "🌠", "threshold": 50, "kind": "generations"},
+    {"id": "first_favorite", "name": "Primul favorit", "icon": "❤️", "threshold": 1, "kind": "favorites"},
+    {"id": "ten_favorites", "name": "Colecționar", "icon": "📚", "threshold": 10, "kind": "favorites"},
+    {"id": "streak_3", "name": "Foc mic", "icon": "🔥", "threshold": 3, "kind": "streak"},
+    {"id": "streak_7", "name": "O săptămână!", "icon": "🔥🔥", "threshold": 7, "kind": "streak"},
+    {"id": "streak_30", "name": "Pasionat de gătit", "icon": "🔥🔥🔥", "threshold": 30, "kind": "streak"},
+    {"id": "first_share", "name": "Cunoscut printre prieteni", "icon": "📤", "threshold": 1, "kind": "shares"},
+]
+
+
+async def _update_user_streak_and_stats(user_id: str) -> dict:
+    u = await db.users.find_one({"id": user_id}, {"_id": 0})
+    if not u:
+        return {}
+    today = datetime.now(timezone.utc).date()
+    last_str = u.get("last_cook_date")
+    streak = int(u.get("streak_days") or 0)
+    if last_str:
+        try:
+            last = datetime.fromisoformat(last_str).date()
+            delta = (today - last).days
+            if delta == 0:
+                pass  # already counted today
+            elif delta == 1:
+                streak += 1
+            else:
+                streak = 1
+        except Exception:
+            streak = 1
+    else:
+        streak = 1
+    total_gens = int(u.get("total_generations") or 0) + 1
+    new_badges = await _check_and_award_badges(user_id, total_gens, streak)
+    await db.users.update_one(
+        {"id": user_id},
+        {"$set": {
+            "streak_days": streak,
+            "last_cook_date": today.isoformat(),
+            "total_generations": total_gens,
+        }},
+    )
+    return {"streak_days": streak, "total_generations": total_gens, "new_badges": new_badges}
+
+
+async def _check_and_award_badges(user_id: str, total_gens: int, streak: int) -> list:
+    u = await db.users.find_one({"id": user_id}, {"_id": 0, "badges": 1})
+    owned = set((u or {}).get("badges") or [])
+    fav_count = await db.user_favorites.count_documents({"user_id": user_id})
+    share_count = await db.recipes.count_documents({"created_by_user_id": user_id, "share_enabled": True})
+    metrics = {"generations": total_gens, "favorites": fav_count, "streak": streak, "shares": share_count}
+    new_badges = []
+    for b in BADGE_DEFS:
+        if b["id"] in owned:
+            continue
+        if metrics.get(b["kind"], 0) >= b["threshold"]:
+            new_badges.append(b)
+            owned.add(b["id"])
+    if new_badges:
+        await db.users.update_one({"id": user_id}, {"$set": {"badges": list(owned)}})
+    return new_badges
+
+
+def _level_from_gens(total: int) -> dict:
+    levels = [
+        (0, "Vizitator", 5),
+        (5, "Bucătar de weekend", 15),
+        (15, "Chef de cartier", 35),
+        (35, "Chef stelat", 100),
+        (100, "Master Chef", 999),
+    ]
+    for i, (low, name, nxt) in enumerate(levels):
+        if total < nxt:
+            return {
+                "level": i + 1,
+                "name": name,
+                "progress": total - low,
+                "needed_to_next": nxt - total,
+                "next_milestone": nxt,
+            }
+    return {"level": len(levels), "name": "Master Chef", "progress": total, "needed_to_next": 0, "next_milestone": total}
+
+
+@api_router.get("/me/stats")
+async def my_stats(user: dict = Depends(get_current_user)):
+    total_gens = int(user.get("total_generations") or 0)
+    fav_count = await db.user_favorites.count_documents({"user_id": user["id"]})
+    gens = await db.generations.find({"user_id": user["id"]}, {"_id": 0, "ingredients": 1, "created_at": 1}).to_list(200)
+    # most-used ingredients
+    from collections import Counter
+    counter = Counter()
+    for g in gens:
+        for ing in g.get("ingredients", []) or []:
+            counter[ing.lower()] += 1
+    top_ings = [{"name": k, "count": v} for k, v in counter.most_common(5)]
+    # weekly count (last 7 days)
+    week_ago = datetime.now(timezone.utc) - timedelta(days=7)
+    week_count = sum(1 for g in gens if g.get("created_at") and datetime.fromisoformat(g["created_at"]) >= week_ago)
+    return {
+        "streak_days": int(user.get("streak_days") or 0),
+        "total_generations": total_gens,
+        "favorites_count": fav_count,
+        "top_ingredients": top_ings,
+        "this_week": week_count,
+        "level": _level_from_gens(total_gens),
+        "badges": [b for b in BADGE_DEFS if b["id"] in set(user.get("badges") or [])],
+        "available_badges": BADGE_DEFS,
+    }
+
+
+# =====================================================
+# FRIDGE SCAN (vision)
+# =====================================================
+class ImageBase64Request(BaseModel):
+    image_base64: str
+
+
+@api_router.post("/ingredients/scan")
+async def scan_ingredients(body: ImageBase64Request, user: dict = Depends(get_current_user)):
+    raw = body.image_base64
+    if "," in raw and raw.startswith("data:"):
+        raw = raw.split(",", 1)[1]
+    chat = LlmChat(
+        api_key=EMERGENT_LLM_KEY,
+        session_id=f"scan-{uuid.uuid4()}",
+        system_message=(
+            "Ești un asistent care identifică alimente și ingrediente într-o poză. "
+            "Răspunzi STRICT în JSON valid, fără markdown, fără text suplimentar."
+        ),
+    ).with_model("gemini", "gemini-3-flash-preview")
+
+    prompt = (
+        "Analizează imaginea și extrage doar ingredientele/alimentele vizibile (frigider, "
+        "cămară, masă, ce e). Returnează o listă în română (cuvinte simple, fără cantități, "
+        "fără descriere). Maxim 15 ingrediente. JSON format:\n"
+        "{\"ingredients\": [\"roșii\", \"brânză\", \"ouă\"]}"
+    )
+
+    msg = UserMessage(text=prompt, file_contents=[ImageContent(image_base64=raw)])
+    response = await chat.send_message(msg)
+    text = response if isinstance(response, str) else str(response)
+    try:
+        data = json.loads(text)
+    except Exception:
+        m = re.search(r"\{[\s\S]*\}", text)
+        if not m:
+            raise HTTPException(status_code=500, detail="Nu am putut analiza imaginea")
+        data = json.loads(m.group(0))
+    ings = data.get("ingredients") or []
+    ings = [str(i).strip().lower() for i in ings if str(i).strip()]
+    return {"ingredients": ings[:15]}
+
+
+# =====================================================
+# CHAT WITH CHEF AI (on a recipe)
+# =====================================================
+class ChefChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=2000)
+
+
+@api_router.get("/recipes/{recipe_id}/chat")
+async def get_chat_history(recipe_id: str, user: dict = Depends(get_current_user)):
+    docs = await db.chef_chats.find(
+        {"user_id": user["id"], "recipe_id": recipe_id}, {"_id": 0}
+    ).sort("created_at", 1).to_list(200)
+    return docs
+
+
+@api_router.post("/recipes/{recipe_id}/chat")
+async def chef_chat(recipe_id: str, body: ChefChatRequest, user: dict = Depends(get_current_user)):
+    recipe = await db.recipes.find_one({"id": recipe_id}, {"_id": 0})
+    if not recipe:
+        raise HTTPException(status_code=404, detail="Rețeta nu a fost găsită")
+
+    # Save user message
+    user_msg = {
+        "id": str(uuid.uuid4()),
+        "user_id": user["id"],
+        "recipe_id": recipe_id,
+        "role": "user",
+        "content": body.message,
+        "created_at": now_iso(),
+    }
+    await db.chef_chats.insert_one(user_msg)
+
+    # Build conversation context
+    history = await db.chef_chats.find(
+        {"user_id": user["id"], "recipe_id": recipe_id}, {"_id": 0, "role": 1, "content": 1}
+    ).sort("created_at", 1).to_list(20)
+
+    system = (
+        f"Ești un chef român prietenos. Discuți cu utilizatorul despre o rețetă specifică pe care o gătește. "
+        f"Răspunzi scurt, prietenos, doar în română. Maxim 3-4 propoziții pe răspuns.\n\n"
+        f"Rețeta: {recipe.get('title')}\n"
+        f"Ingrediente folosite: {', '.join(recipe.get('ingredients_used') or [])}\n"
+        f"Extra: {', '.join(recipe.get('ingredients_extra') or [])}\n"
+        f"Timp: {recipe.get('cooking_time_minutes')} min · Porții: {recipe.get('servings')} · Calorii: {recipe.get('calories_per_serving')}/porție\n"
+        f"Pași: {' | '.join(recipe.get('steps') or [])}"
+    )
+
+    chat = LlmChat(
+        api_key=EMERGENT_LLM_KEY,
+        session_id=f"chef-{user['id']}-{recipe_id}",
+        system_message=system,
+    ).with_model("anthropic", "claude-sonnet-4-5-20250929")
+
+    # Replay last few messages so the model has context
+    # The library doesn't take pre-history; we concat into the user message instead.
+    convo_recap = ""
+    for h in history[:-1][-10:]:
+        prefix = "User" if h["role"] == "user" else "Chef"
+        convo_recap += f"{prefix}: {h['content']}\n"
+
+    full = f"{convo_recap}User: {body.message}\nChef:"
+    msg = UserMessage(text=full)
+    response = await chat.send_message(msg)
+    text = (response if isinstance(response, str) else str(response)).strip()
+
+    assistant_msg = {
+        "id": str(uuid.uuid4()),
+        "user_id": user["id"],
+        "recipe_id": recipe_id,
+        "role": "assistant",
+        "content": text,
+        "created_at": now_iso(),
+    }
+    await db.chef_chats.insert_one(assistant_msg)
+    return {"role": "assistant", "content": text, "created_at": assistant_msg["created_at"]}
+
+
+# =====================================================
+# RECIPE REMIX
+# =====================================================
+REMIX_TYPES = {
+    "spicy": "Fă rețeta mai PICANTĂ (adaugă ardei iute, condimente picante, păstrează structura).",
+    "healthy": "Fă rețeta mai SĂNĂTOASĂ (mai puține calorii, mai multe legume, gătit la abur/cuptor în loc de prăjit).",
+    "fast": "Fă rețeta mai RAPIDĂ (sub 20 min, pași simpli, scurtează gătitul).",
+    "vegan": "Transformă rețeta în VARIANTĂ VEGANĂ (înlocuiește produsele animale).",
+    "gourmet": "Fă o versiune mai PRETENȚIOASĂ / RESTAURANT (plating, ingrediente premium, tehnică).",
+}
+
+
+class RemixRequest(BaseModel):
+    remix_type: Literal["spicy", "healthy", "fast", "vegan", "gourmet"]
+
+
+@api_router.post("/recipes/{recipe_id}/remix")
+async def remix_recipe(
+    recipe_id: str,
+    body: RemixRequest,
+    background_tasks: BackgroundTasks,
+    user: dict = Depends(get_current_user),
+):
+    original = await db.recipes.find_one({"id": recipe_id}, {"_id": 0})
+    if not original:
+        raise HTTPException(status_code=404, detail="Rețeta nu a fost găsită")
+    if not await _user_can_access_recipe(user["id"], recipe_id):
+        raise HTTPException(status_code=403, detail="Nu poți remix-a această rețetă")
+
+    instruction = REMIX_TYPES[body.remix_type]
+    profile = user.get("profile") or {}
+    prompt = f"""
+Pornind de la rețeta originală de mai jos, generează O SINGURĂ versiune nouă.
+{instruction}
+Păstrează cât mai mult din ingredientele originale ale utilizatorului.
+
+REȚETA ORIGINALĂ:
+- Titlu: {original.get('title')}
+- Ingrediente folosite: {', '.join(original.get('ingredients_used') or [])}
+- Ingrediente extra: {', '.join(original.get('ingredients_extra') or [])}
+- Pași: {' | '.join(original.get('steps') or [])}
+
+Profil utilizator: {_build_profile_context(profile)}
+
+Răspunde STRICT cu JSON (fără ```):
+{{
+  "recipes": [
+    {{
+      "title": "Titlu nou",
+      "description": "Descriere scurtă",
+      "match_percentage": 90,
+      "cooking_time_minutes": 20,
+      "difficulty": "ușor | mediu | avansat",
+      "servings": 2,
+      "calories_per_serving": 380,
+      "ingredients_used": ["..."],
+      "ingredients_extra": ["..."],
+      "steps": ["Pas 1...", "..."],
+      "tags": ["remix", "{body.remix_type}"],
+      "nutrition_note": "...",
+      "image_query": "scurt prompt EN pentru imagine"
+    }}
+  ]
+}}
+"""
+    chat = LlmChat(
+        api_key=EMERGENT_LLM_KEY,
+        session_id=f"remix-{uuid.uuid4()}",
+        system_message="Ești un chef român creativ. Răspunzi STRICT în JSON valid, fără text suplimentar.",
+    ).with_model("anthropic", "claude-sonnet-4-5-20250929")
+
+    response = await chat.send_message(UserMessage(text=prompt))
+    text = response if isinstance(response, str) else str(response)
+    try:
+        data = json.loads(text)
+    except Exception:
+        m = re.search(r"\{[\s\S]*\}", text)
+        if not m:
+            raise HTTPException(status_code=500, detail="Nu am putut crea remix-ul")
+        data = json.loads(m.group(0))
+
+    remix_list = data.get("recipes") or []
+    if not remix_list:
+        raise HTTPException(status_code=500, detail="Nu am putut crea remix-ul")
+    r = remix_list[0]
+    rid = str(uuid.uuid4())
+    image_query = r.get("image_query") or r.get("title", "food")
+    recipe_doc = {
+        "id": rid,
+        "title": r.get("title", "Rețetă (remix)"),
+        "description": r.get("description", ""),
+        "image_url": _recipe_image_url(rid),
+        "image_fallback_url": _unsplash_fallback(rid),
+        "image_storage_path": None,
+        "image_query": image_query,
+        "match_percentage": int(r.get("match_percentage") or 85),
+        "cooking_time_minutes": int(r.get("cooking_time_minutes") or 25),
+        "difficulty": r.get("difficulty") or "ușor",
+        "servings": int(r.get("servings") or 2),
+        "calories_per_serving": int(r.get("calories_per_serving") or 400),
+        "ingredients_used": r.get("ingredients_used") or [],
+        "ingredients_extra": r.get("ingredients_extra") or [],
+        "steps": r.get("steps") or [],
+        "tags": (r.get("tags") or []) + [f"remix:{body.remix_type}"],
+        "nutrition_note": r.get("nutrition_note"),
+        "created_by_user_id": user["id"],
+        "created_at": now_iso(),
+        "share_token": None,
+        "share_enabled": False,
+        "remix_of_recipe_id": recipe_id,
+        "remix_type": body.remix_type,
+    }
+    await db.recipes.insert_one(recipe_doc)
+    # link as a single-recipe generation so the user can find it in history
+    await db.generations.insert_one({
+        "id": str(uuid.uuid4()),
+        "user_id": user["id"],
+        "ingredients": original.get("ingredients_used") or [],
+        "craving": f"remix:{body.remix_type}",
+        "created_at": now_iso(),
+        "recipe_ids": [rid],
+    })
+    background_tasks.add_task(_persist_and_update_recipe_image, rid, image_query)
+    return {k: recipe_doc[k] for k in recipe_doc if k != "_id"}
+
+
+# =====================================================
+# SHOPPING LIST
+# =====================================================
+@api_router.get("/recipes/{recipe_id}/shopping-list")
+async def shopping_list(recipe_id: str, user: dict = Depends(get_current_user)):
+    recipe = await db.recipes.find_one({"id": recipe_id}, {"_id": 0})
+    if not recipe:
+        raise HTTPException(status_code=404, detail="Rețeta nu a fost găsită")
+    if not await _user_can_access_recipe(user["id"], recipe_id):
+        raise HTTPException(status_code=404, detail="Rețeta nu a fost găsită")
+    items = recipe.get("ingredients_extra") or []
+    text = f"🛒 Listă cumpărături pentru: {recipe.get('title')}\n\n" + "\n".join(f"☐ {i}" for i in items)
+    return {"title": recipe.get("title"), "items": items, "share_text": text}
+
+
+# =====================================================
+# PUBLIC EXPLORE + SHARE OG
+# =====================================================
+@api_router.get("/public/explore")
+async def public_explore(limit: int = Query(default=24, ge=1, le=50)):
+    docs = await db.recipes.find(
+        {"share_enabled": True},
+        {"_id": 0, "id": 1, "title": 1, "description": 1, "image_url": 1, "image_fallback_url": 1,
+         "match_percentage": 1, "cooking_time_minutes": 1, "calories_per_serving": 1, "servings": 1,
+         "tags": 1, "share_token": 1, "created_at": 1},
+    ).sort("created_at", -1).to_list(limit)
+    return docs
+
+
+@app.get("/api/share/{share_token}", response_class=HTMLResponse)
+async def share_html(share_token: str, request: Request):
+    doc = await db.recipes.find_one(
+        {"share_token": share_token, "share_enabled": True},
+        {"_id": 0, "title": 1, "description": 1, "image_url": 1, "image_fallback_url": 1, "id": 1},
+    )
+    if not doc:
+        return HTMLResponse("<html><body><h1>Rețetă indisponibilă</h1></body></html>", status_code=404)
+    title = doc.get("title", "Rețetă Cook It Up")
+    desc = doc.get("description", "")
+    img = doc.get("image_url", "") or ""
+    # Build absolute URL (required by OG crawlers like WhatsApp/Discord/Facebook).
+    proto = request.headers.get("x-forwarded-proto", request.url.scheme or "https")
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc
+    base = f"{proto}://{host}"
+    if img.startswith("/"):
+        img_abs = f"{base}{img}"
+    elif img.startswith("http"):
+        img_abs = img
+    else:
+        img_abs = doc.get("image_fallback_url") or ""
+    target = f"{base}/r/{share_token}"
+    html = f"""<!doctype html>
+<html lang="ro">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>{title} · Cook It Up</title>
+  <meta name="description" content="{desc}" />
+  <meta property="og:type" content="article" />
+  <meta property="og:title" content="{title}" />
+  <meta property="og:description" content="{desc}" />
+  <meta property="og:image" content="{img_abs}" />
+  <meta property="og:image:width" content="720" />
+  <meta property="og:image:height" content="480" />
+  <meta property="og:url" content="{target}" />
+  <meta property="og:site_name" content="Cook It Up" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="{title}" />
+  <meta name="twitter:description" content="{desc}" />
+  <meta name="twitter:image" content="{img_abs}" />
+  <meta http-equiv="refresh" content="0; url=/r/{share_token}" />
+  <link rel="canonical" href="{target}" />
+</head>
+<body style="font-family:system-ui;padding:40px;text-align:center;">
+  <h1>{title}</h1>
+  <p>{desc}</p>
+  <p><a href="/r/{share_token}">Deschide rețeta →</a></p>
+</body>
+</html>"""
+    return HTMLResponse(content=html)
+
+
+# =====================================================
+# SHARE CARD GENERATION (Instagram Story 1080x1920)
+# =====================================================
+def _wrap_text(draw, text, font, max_width):
+    words = text.split()
+    lines, cur = [], ""
+    for w in words:
+        test = (cur + " " + w).strip()
+        if draw.textlength(test, font=font) <= max_width:
+            cur = test
+        else:
+            if cur:
+                lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def _generate_share_card(recipe: dict) -> bytes:
+    W, H = 1080, 1920
+    img = Image.new("RGB", (W, H), (255, 253, 247))
+    draw = ImageDraw.Draw(img)
+
+    # Try to load the recipe image
+    bg = None
+    try:
+        path = recipe.get("image_storage_path")
+        if path:
+            got = storage_get(path)
+            if got:
+                content, _ = got
+                bg = Image.open(BytesIO(content)).convert("RGB")
+        if not bg:
+            url = recipe.get("image_fallback_url")
+            if url:
+                r = requests.get(url, timeout=10)
+                if r.status_code == 200:
+                    bg = Image.open(BytesIO(r.content)).convert("RGB")
+    except Exception as e:
+        logger.warning("share card bg load failed: %s", e)
+    if bg:
+        # crop & paste centered on top half
+        bg_w, bg_h = bg.size
+        target_w, target_h = W, int(H * 0.55)
+        ratio = max(target_w / bg_w, target_h / bg_h)
+        nw, nh = int(bg_w * ratio), int(bg_h * ratio)
+        bg = bg.resize((nw, nh), Image.LANCZOS)
+        # center crop to (W, target_h)
+        left = (nw - target_w) // 2
+        top = (nh - target_h) // 2
+        bg = bg.crop((left, top, left + target_w, top + target_h))
+        img.paste(bg, (0, 0))
+
+    # gradient overlay at bottom of image area
+    overlay = Image.new("RGBA", (W, 200), (0, 0, 0, 0))
+    od = ImageDraw.Draw(overlay)
+    for i in range(200):
+        a = int(180 * (i / 200))
+        od.line([(0, i), (W, i)], fill=(45, 49, 66, a))
+    img.paste(overlay, (0, int(H * 0.55) - 200), overlay)
+
+    # Bottom panel
+    panel_top = int(H * 0.55)
+    draw.rectangle([0, panel_top, W, H], fill=(255, 253, 247))
+
+    # Try to load fonts (fallback to default)
+    def _load(size):
+        for path in [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ]:
+            try:
+                return ImageFont.truetype(path, size)
+            except Exception:
+                continue
+        return ImageFont.load_default()
+
+    f_brand = _load(40)
+    f_title = _load(76)
+    f_meta = _load(40)
+    f_body = _load(34)
+
+    # brand pill
+    pill_text = "🍳 Cook It Up"
+    draw.rectangle([60, panel_top + 50, 460, panel_top + 130], fill=(255, 87, 34))
+    draw.text((90, panel_top + 70), pill_text, fill=(255, 255, 255), font=f_brand)
+
+    # title (wrap)
+    title = recipe.get("title", "Rețetă")
+    title_lines = _wrap_text(draw, title, f_title, W - 120)[:3]
+    y = panel_top + 170
+    for line in title_lines:
+        draw.text((60, y), line, fill=(45, 49, 66), font=f_title)
+        y += 90
+
+    # meta row
+    meta = f"⏱ {recipe.get('cooking_time_minutes', 30)} min   ·   🔥 {recipe.get('calories_per_serving', 400)} kcal   ·   🍽 {recipe.get('servings', 2)} porții"
+    draw.text((60, y + 20), meta, fill=(92, 97, 122), font=f_meta)
+    y += 100
+
+    # description (wrap)
+    desc = recipe.get("description", "")
+    if desc:
+        desc_lines = _wrap_text(draw, desc, f_body, W - 120)[:4]
+        for line in desc_lines:
+            draw.text((60, y), line, fill=(92, 97, 122), font=f_body)
+            y += 50
+
+    # footer CTA
+    draw.rectangle([60, H - 200, W - 60, H - 80], fill=(45, 49, 66))
+    draw.text((100, H - 170), "Scanează & primește 3 rețete din ce ai în casă →", fill=(255, 255, 255), font=f_meta)
+    draw.text((100, H - 60), "cookitup.ro", fill=(255, 87, 34), font=f_meta)
+
+    out = BytesIO()
+    img.save(out, format="JPEG", quality=85)
+    return out.getvalue()
+
+
+@app.get("/api/recipes/{recipe_id}/share-card.jpg")
+async def share_card(recipe_id: str):
+    doc = await db.recipes.find_one({"id": recipe_id}, {"_id": 0})
+    if not doc:
+        raise HTTPException(status_code=404, detail="Not found")
+    if not doc.get("share_enabled"):
+        # only allow share card for enabled-share recipes
+        raise HTTPException(status_code=403, detail="Rețeta nu este publică")
+    content = await asyncio.to_thread(_generate_share_card, doc)
+    return Response(
+        content=content,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
 
 
 @api_router.get("/")

@@ -1,0 +1,54 @@
+{
+  "summary": "Tested Cook It Up v3 Atestat feature set (vision scan, chef chat, remix x5, shopping list, public explore, OG share, share card JPEG, stats/streak/badges) for both backend (pytest, 19 tests) and frontend (Playwright). Backend: 19/19 passing. Frontend: 14/16 critical UI flows verified. One minor flake (chef-chat-trigger needed JS click vs Playwright force-click), one real infra concern (Emergent LLM budget exhausted mid-test) and one code-quality issue (chef_chat returns 500 on LLM failure instead of structured fallback).",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "POST /api/recipes/{id}/chat", "issue": "When EMERGENT LLM call fails (e.g., budget exceeded, rate limit), endpoint raises 500 with raw ChatError. Should be wrapped in try/except returning a graceful 503 with structured {role:'assistant', content:'fallback'} so chat history remains consistent (user msg gets saved but assistant does not, causing orphan user-only history)."},
+      {"endpoint": "POST /api/recipes/{id}/remix", "issue": "Remix does NOT call _update_user_streak_and_stats(), so creating recipes via remix never increments user.total_generations, streak_days, or unlocks badges. Only /api/recipes/generate increments stats. Inconsistent and a hidden bug for users who only remix."},
+      {"endpoint": "/api/me/stats", "issue": "Existing recipes generated BEFORE stats tracking was added are not counted — no backfill migration. Seed user user1780469579 has 3+ recipes yet total_generations=0. Consider a one-time backfill computing from generations collection."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "ChefChat trigger button", "issue": "Playwright force-click on [data-testid='chef-chat-trigger'] occasionally fails to open the panel (works via direct JS .click()). The 'Made with Emergent' badge sits at bottom-right and may overlap/intercept events on the 56x56 trigger placed at fixed bottom-6 right-6 (z-30). Suggest moving trigger higher (e.g., bottom-24) or raising z-index above 50 to avoid Emergent badge overlap on mobile.", "selector": "[data-testid='chef-chat-trigger']", "priority": "MEDIUM"},
+      {"component": "ShareLink modal", "issue": "Modal has no Escape-key listener — closing only via X button or backdrop click. Minor UX nit.", "selector": "[data-testid='share-link-modal']", "priority": "LOW"}
+    ],
+    "integration_issues": [
+      {"flow": "Chef Chat send", "issue": "On LLM failure (500), frontend shows fallback toast 'Nu pot răspunde acum…' but the user's outgoing message has already been persisted to db.chef_chats — leaves history with user-only message pairs. Fix on backend (graceful fallback) recommended.", "affected_selectors": ["[data-testid='chef-chat-input']", "[data-testid='chef-chat-send']"]}
+    ],
+    "design_issues": [
+      {"screen": "Recipe Detail", "issues": ["Chef chat floating button stacks visually with 'Made with Emergent' badge on bottom-right; consider z-index or position offset"]}
+    ]
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_cookitup_v3.py",
+    "/app/test_reports/pytest/cookitup_v3_results.xml"
+  ],
+  "action_items": [
+    "Wrap chef_chat LLM call in try/except → return 503 with structured fallback content (don't persist user message before LLM call OR persist a paired error assistant message)",
+    "Call _update_user_streak_and_stats() inside /api/recipes/{id}/remix so badges/streak track remix activity",
+    "(Optional) Backfill user.total_generations/streak from existing generations collection for pre-v3 users",
+    "Raise z-index of chef-chat-trigger (or shift up to bottom-24) to avoid 'Made with Emergent' overlay on mobile/desktop bottom-right",
+    "Investigate Emergent LLM key budget — exhausted at ~0.42 during this test run (vision + 5 remix + chat consume quickly). Consider request budget bump or per-route caching."
+  ],
+  "critical_code_review_comments": [
+    "server.py is 1352 lines — exceeds 700-line guideline. Split into routes/auth.py, routes/recipes.py, routes/chat.py, services/stats.py, services/share.py for maintainability.",
+    "chef_chat builds full history by string concatenation (convo_recap) instead of using the LlmChat conversation API. Works, but loses turn-level structure and inflates tokens. Acceptable for MVP.",
+    "remix_recipe duplicates many lines from generate_recipes (image generation, PIL fallback). Extract _create_recipe_doc(payload, image_bytes) helper to DRY.",
+    "All chef_chats / generations / users queries strip _id via projection or build_dict — good. No ObjectId leaks observed in tested endpoints.",
+    "share_card endpoint generates a 100KB+ JPEG per request synchronously with PIL — consider caching the rendered card (by recipe_id + updated_at) on disk to avoid re-render."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_cookitup_v3.py (new)"
+  ],
+  "success_rate": {"backend": "100% (19/19)", "frontend": "87.5% (14/16 — share modal and chef chat both ultimately verified after retry; chat 500 due to upstream LLM budget exhaustion not code bug)"},
+  "test_credentials": "Seed user: user1780469579@cookitup.ro / Test1234 (existing onboarded user with 3+ recipes & shared one). Shared recipe id 07f802b1-527b-4581-ae21-f0ce81346e1b, share_token=Bd4ojxU7ledEdw.",
+  "seed_data_creation": "Created 5 remix recipes (spicy/healthy/fast/vegan/gourmet) under seed user via parametrized remix test. Also created a couple TEST_v3_other_*@cookitup.ro users for 404-auth-boundary test.",
+  "retest_needed": true,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Backend v3 tests are at /app/backend/tests/test_cookitup_v3.py (pytest). Seed user remains valid; share_token Bd4ojxU7ledEdw still works. The /api/share/{token} HTML route and /api/recipes/{id}/share-card.jpg JPEG route are PUBLIC (no auth). Public explore is also unauth. EMERGENT_LLM_KEY budget can be exhausted by running scan+remix×5+chat consecutively — if 500s appear during retest, check /var/log/supervisor/backend.err.log for 'Budget has been exceeded' message before assuming code bug. Chef-chat-trigger force-click sometimes fails — use page.evaluate JS click for reliability.",
+  "rca_of_the_issue": {
+    "chef_chat_500": "Root cause: EMERGENT LLM budget hit cap (Current cost 0.4185 vs Max 0.4) during sustained LLM-heavy test pass. Reproduction: run scan_ingredients + remix×5 + chat back-to-back; second/third chat call returns 500 with ChatError. Mitigation: wrap LlmChat.send_message in try/except inside chef_chat, return 503 with structured fallback assistant message; OR pre-check budget; bump key budget upstream.",
+    "stats_zero_for_seed_user": "Root cause: stats tracking added in v3 but no backfill from generations collection. _update_user_streak_and_stats only fires on /recipes/generate, never on remix. Mitigation: (1) add stats update call to remix endpoint; (2) one-time migration script over generations collection summing per-user total_generations and earliest day to seed streak."
+  }
+}

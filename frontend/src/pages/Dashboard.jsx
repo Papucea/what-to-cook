@@ -1,11 +1,14 @@
 import { useState } from "react";
 import { Navbar } from "../components/Navbar";
 import { RecipeCard } from "../components/RecipeCard";
-import { Plus, X, Sparkles, Loader2, Refrigerator } from "lucide-react";
+import { FridgeScan } from "../components/FridgeScan";
+import { VoiceInput } from "../components/VoiceInput";
+import { Plus, X, Sparkles, Loader2, Refrigerator, Camera, Dices } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
 import { toast } from "sonner";
 import api from "../lib/api";
 import { useAuth } from "../contexts/AuthContext";
+import { burstConfetti } from "../lib/confetti";
 
 const QUICK = ["ouă", "roșii", "brânză", "paste", "pui", "ardei", "ceapă", "usturoi", "cartofi", "orez", "morcov", "lapte"];
 const CRAVINGS = [
@@ -16,6 +19,17 @@ const CRAVINGS = [
   { id: "comfort", label: "Comfort food" },
 ];
 
+const SURPRISE_POOL = ["ouă", "ceapă", "roșii", "ardei", "pui", "cartofi", "orez", "brânză", "paste", "morcov", "spanac", "usturoi"];
+const randPick = (n) => {
+  const pool = [...SURPRISE_POOL];
+  const out = [];
+  while (out.length < n && pool.length) {
+    const i = Math.floor(Math.random() * pool.length);
+    out.push(pool.splice(i, 1)[0]);
+  }
+  return out;
+};
+
 export default function Dashboard() {
   const { user } = useAuth();
   const [ingredients, setIngredients] = useState([]);
@@ -25,6 +39,8 @@ export default function Dashboard() {
   const [loading, setLoading] = useState(false);
   const [recipes, setRecipes] = useState([]);
   const [favIds, setFavIds] = useState(new Set());
+  const [scanOpen, setScanOpen] = useState(false);
+  const [rouletteSpin, setRouletteSpin] = useState(false);
 
   const addIngredient = (val) => {
     const v = (val || input).trim().toLowerCase();
@@ -37,12 +53,21 @@ export default function Dashboard() {
     setInput("");
   };
 
-  const removeIngredient = (v) => {
-    setIngredients(ingredients.filter((x) => x !== v));
+  const addMany = (items) => {
+    const fresh = items.filter((i) => !ingredients.includes(i));
+    if (fresh.length === 0) {
+      toast.message("Le aveai deja pe toate :)");
+      return;
+    }
+    setIngredients([...ingredients, ...fresh]);
+    toast.success(`+${fresh.length} ingrediente adăugate`);
   };
 
-  const generate = async () => {
-    if (ingredients.length === 0) {
+  const removeIngredient = (v) => setIngredients(ingredients.filter((x) => x !== v));
+
+  const generate = async (ingsOverride = null, cravingOverride = null) => {
+    const ings = ingsOverride || ingredients;
+    if (ings.length === 0) {
       toast.error("Adaugă cel puțin un ingredient");
       return;
     }
@@ -50,17 +75,31 @@ export default function Dashboard() {
     setRecipes([]);
     try {
       const { data } = await api.post("/recipes/generate", {
-        ingredients,
-        craving: craving || null,
+        ingredients: ings,
+        craving: cravingOverride !== null ? cravingOverride : craving || null,
         max_time_minutes: maxTime ? parseInt(maxTime) : null,
       });
       setRecipes(data.recipes);
+      burstConfetti("sides");
       toast.success(`Am pregătit ${data.recipes.length} rețete pentru tine!`);
     } catch (e) {
       toast.error(e?.response?.data?.detail || "Nu am putut genera rețete. Mai încearcă o dată.");
     } finally {
       setLoading(false);
     }
+  };
+
+  const moodRoulette = async () => {
+    setRouletteSpin(true);
+    const picks = randPick(4);
+    setIngredients(picks);
+    const moods = ["Sățios", "Rapid", "Sănătos", "Comfort food"];
+    const craving = moods[Math.floor(Math.random() * moods.length)];
+    setCraving(craving);
+    setTimeout(() => {
+      setRouletteSpin(false);
+      generate(picks, craving);
+    }, 1500);
   };
 
   const toggleFav = async (id) => {
@@ -72,6 +111,7 @@ export default function Dashboard() {
         else n.delete(id);
         return n;
       });
+      if (data.is_favorite) burstConfetti("default");
       toast.success(data.is_favorite ? "Adăugată la favorite" : "Eliminată din favorite");
     } catch {
       toast.error("Ceva nu a mers bine");
@@ -95,8 +135,30 @@ export default function Dashboard() {
             Salut, {user?.name?.split(" ")[0] || "chef"}! Ce ai prin frigider?
           </h1>
           <p className="text-brand-muted mb-6">
-            Scrie ingredientele unul câte unul și apasă <b>Enter</b>. Apoi alege ce poftă ai.
+            Tastează, vorbește, sau pune-i o poză AI-ului 📸
           </p>
+
+          {/* Big action row */}
+          <div className="flex flex-wrap gap-2 mb-4">
+            <button
+              onClick={() => setScanOpen(true)}
+              data-testid="open-scan-btn"
+              className="pill bg-brand-ink text-white hover:bg-brand-orange px-5 py-3"
+            >
+              <Camera className="w-5 h-5" strokeWidth={2.6} />
+              Scanează frigiderul
+            </button>
+            <VoiceInput onResult={addMany} />
+            <button
+              onClick={moodRoulette}
+              disabled={rouletteSpin || loading}
+              data-testid="mood-roulette-btn"
+              className="pill bg-brand-yellow text-brand-ink hover:bg-brand-orange hover:text-white px-5 py-3 disabled:opacity-60"
+            >
+              <Dices className={`w-5 h-5 ${rouletteSpin ? "animate-spin" : ""}`} strokeWidth={2.6} />
+              Sunt indecis
+            </button>
+          </div>
 
           <div className="flex gap-2 mb-4">
             <input
@@ -110,7 +172,7 @@ export default function Dashboard() {
                 }
               }}
               placeholder="ex: ouă, roșii, brânză..."
-              className="flex-1 px-5 py-4 rounded-full border-2 border-brand-line bg-white focus:border-brand-orange focus:outline-none text-base"
+              className="flex-1 px-5 py-4 rounded-full border-2 border-brand-line bg-[var(--brand-card)] focus:border-brand-orange focus:outline-none text-base"
             />
             <button
               onClick={() => addIngredient()}
@@ -122,7 +184,6 @@ export default function Dashboard() {
             </button>
           </div>
 
-          {/* Quick suggestions */}
           <div className="flex flex-wrap gap-2 mb-6">
             <span className="text-xs uppercase tracking-widest text-brand-muted w-full mb-1">Sugestii rapide:</span>
             {QUICK.filter((q) => !ingredients.includes(q)).map((q) => (
@@ -137,7 +198,6 @@ export default function Dashboard() {
             ))}
           </div>
 
-          {/* selected ingredients */}
           {ingredients.length > 0 && (
             <div className="mb-6">
               <div className="text-xs uppercase tracking-widest text-brand-muted mb-2">
@@ -169,7 +229,6 @@ export default function Dashboard() {
             </div>
           )}
 
-          {/* craving + time */}
           <div className="grid sm:grid-cols-2 gap-6 mb-6">
             <div>
               <div className="text-xs uppercase tracking-widest text-brand-muted mb-2">Am poftă de ceva...</div>
@@ -200,13 +259,13 @@ export default function Dashboard() {
                 placeholder="ex: 30"
                 value={maxTime}
                 onChange={(e) => setMaxTime(e.target.value)}
-                className="w-full px-5 py-3 rounded-full border-2 border-brand-line bg-white focus:border-brand-orange focus:outline-none"
+                className="w-full px-5 py-3 rounded-full border-2 border-brand-line bg-[var(--brand-card)] focus:border-brand-orange focus:outline-none"
               />
             </div>
           </div>
 
           <button
-            onClick={generate}
+            onClick={() => generate()}
             disabled={loading || ingredients.length === 0}
             data-testid="generate-recipes-btn"
             className="w-full sm:w-auto pill bg-brand-orange text-white text-base px-8 py-4 hover:bg-brand-orangeDark shadow-pop disabled:opacity-50 hover:-translate-y-0.5 transition-all"
@@ -225,7 +284,6 @@ export default function Dashboard() {
           </button>
         </motion.section>
 
-        {/* RESULTS */}
         {loading && (
           <div className="mt-10 grid sm:grid-cols-2 lg:grid-cols-3 gap-6" data-testid="loading-skeletons">
             {[0, 1, 2].map((i) => (
@@ -264,6 +322,13 @@ export default function Dashboard() {
           </section>
         )}
       </main>
+
+      {scanOpen && (
+        <FridgeScan
+          onClose={() => setScanOpen(false)}
+          onIngredientsDetected={(items) => addMany(items)}
+        />
+      )}
     </div>
   );
 }

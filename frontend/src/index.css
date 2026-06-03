@@ -26,17 +26,42 @@
     --input: 213 27% 90%;
     --ring: 14 100% 57%;
     --radius: 1rem;
+
+    --brand-bg: #FFFDF7;
+    --brand-ink: #2D3142;
+    --brand-muted: #5C617A;
+    --brand-line: #E2E8F0;
+    --brand-card: #FFFFFF;
+  }
+  .dark {
+    --background: 230 18% 12%;
+    --foreground: 44 100% 96%;
+    --card: 230 18% 16%;
+    --card-foreground: 44 100% 96%;
+    --popover: 230 18% 16%;
+    --popover-foreground: 44 100% 96%;
+    --primary: 14 100% 60%;
+    --primary-foreground: 0 0% 100%;
+    --muted: 230 14% 22%;
+    --muted-foreground: 220 10% 70%;
+    --border: 230 14% 22%;
+    --input: 230 14% 22%;
+
+    --brand-bg: #181B26;
+    --brand-ink: #FFF7E1;
+    --brand-muted: #A0A6BE;
+    --brand-line: #2A2F40;
+    --brand-card: #21263A;
   }
 }
 
 @layer base {
-  * {
-    @apply border-border;
-  }
-  html,
-  body {
-    @apply bg-brand-bg text-brand-ink;
+  * { @apply border-border; }
+  html, body {
+    background: var(--brand-bg);
+    color: var(--brand-ink);
     font-family: "Nunito", ui-sans-serif, system-ui, sans-serif;
+    transition: background-color 0.3s ease, color 0.3s ease;
   }
   h1, h2, h3, h4 {
     font-family: "Fredoka", ui-sans-serif, system-ui, sans-serif;
@@ -49,21 +74,25 @@
 }
 
 @layer utilities {
+  .bg-brand-bg { background-color: var(--brand-bg); }
+  .text-brand-ink { color: var(--brand-ink); }
+  .text-brand-muted { color: var(--brand-muted); }
+  .border-brand-line { border-color: var(--brand-line); }
   .bg-grid {
     background-image:
-      radial-gradient(circle at 1px 1px, rgba(45,49,66,0.07) 1px, transparent 0);
+      radial-gradient(circle at 1px 1px, color-mix(in srgb, var(--brand-ink) 10%, transparent) 1px, transparent 0);
     background-size: 24px 24px;
   }
   .pill {
     @apply inline-flex items-center gap-2 rounded-full px-4 py-2 font-semibold text-sm transition-all;
   }
   .card-soft {
-    @apply bg-white rounded-3xl border border-brand-line shadow-playful;
+    background: var(--brand-card);
+    border: 1px solid var(--brand-line);
+    @apply rounded-3xl shadow-playful;
   }
 }
 
 @layer base {
-  [data-debug-wrapper="true"] {
-    display: contents !important;
-  }
+  [data-debug-wrapper="true"] { display: contents !important; }
 }

@@ -11,6 +11,8 @@ import Favorites from "@/pages/Favorites";
 import Profile from "@/pages/Profile";
 import History from "@/pages/History";
 import PublicRecipe from "@/pages/PublicRecipe";
+import CookingMode from "@/pages/CookingMode";
+import Explore from "@/pages/Explore";
 
 const LandingOrApp = () => {
   const { user, loading } = useAuth();
@@ -30,6 +32,7 @@ function App() {
             <Route path="/login" element={<Auth mode="login" />} />
             <Route path="/register" element={<Auth mode="register" />} />
             <Route path="/r/:token" element={<PublicRecipe />} />
+            <Route path="/explore" element={<Explore />} />
             <Route
               path="/onboarding"
               element={
@@ -40,6 +43,7 @@ function App() {
             />
             <Route path="/app" element={<ProtectedRoute><Dashboard /></ProtectedRoute>} />
             <Route path="/recipe/:id" element={<ProtectedRoute><RecipeDetail /></ProtectedRoute>} />
+            <Route path="/cook/:id" element={<ProtectedRoute><CookingMode /></ProtectedRoute>} />
             <Route path="/favorites" element={<ProtectedRoute><Favorites /></ProtectedRoute>} />
             <Route path="/history" element={<ProtectedRoute><History /></ProtectedRoute>} />
             <Route path="/profile" element={<ProtectedRoute><Profile /></ProtectedRoute>} />

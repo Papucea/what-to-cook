@@ -1,10 +1,12 @@
 import { Link, NavLink, useNavigate } from "react-router-dom";
 import { useAuth } from "../contexts/AuthContext";
-import { ChefHat, Heart, History, User, LogOut, Menu, X } from "lucide-react";
+import { ChefHat, Heart, History, User, LogOut, Menu, X, Compass } from "lucide-react";
 import { useState } from "react";
+import { ThemeToggle } from "./ThemeToggle";
 
 const links = [
   { to: "/app", label: "Bucătărie", icon: ChefHat, testid: "nav-kitchen" },
+  { to: "/explore", label: "Descoperă", icon: Compass, testid: "nav-explore" },
   { to: "/favorites", label: "Favorite", icon: Heart, testid: "nav-favorites" },
   { to: "/history", label: "Istoric", icon: History, testid: "nav-history" },
   { to: "/profile", label: "Profil", icon: User, testid: "nav-profile" },
@@ -16,7 +18,7 @@ export const Navbar = () => {
   const [open, setOpen] = useState(false);
 
   return (
-    <header className="sticky top-0 z-40 bg-white/85 backdrop-blur-xl border-b border-brand-line">
+    <header className="sticky top-0 z-40 bg-[var(--brand-card)]/85 backdrop-blur-xl border-b border-brand-line">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 py-4 flex items-center justify-between">
         <Link to={user ? "/app" : "/"} className="flex items-center gap-2 group" data-testid="nav-logo">
           <div className="w-10 h-10 rounded-2xl bg-brand-orange grid place-items-center text-white shadow-pop group-hover:rotate-6 transition-transform">
@@ -44,9 +46,10 @@ export const Navbar = () => {
         )}
 
         <div className="flex items-center gap-2">
+          <ThemeToggle />
           {user ? (
             <>
-              <span className="hidden sm:inline text-sm text-brand-muted">Salut, <b className="text-brand-ink">{user.name}</b></span>
+              <span className="hidden lg:inline text-sm text-brand-muted">Salut, <b className="text-brand-ink">{user.name}</b></span>
               <button
                 onClick={() => { logout(); navigate("/"); }}
                 data-testid="nav-logout-btn"
@@ -65,9 +68,8 @@ export const Navbar = () => {
             </>
           ) : (
             <>
-              <Link to="/login" className="pill hover:bg-brand-line/50" data-testid="nav-login-link">
-                Conectează-te
-              </Link>
+              <Link to="/explore" className="pill hover:bg-brand-line/50" data-testid="nav-explore-public">Descoperă</Link>
+              <Link to="/login" className="pill hover:bg-brand-line/50" data-testid="nav-login-link">Conectează-te</Link>
               <Link
                 to="/register"
                 className="pill bg-brand-orange text-white hover:bg-brand-orangeDark shadow-pop"
@@ -80,7 +82,7 @@ export const Navbar = () => {
         </div>
       </div>
       {user && open && (
-        <div className="md:hidden border-t border-brand-line bg-white">
+        <div className="md:hidden border-t border-brand-line bg-[var(--brand-card)]">
           <div className="px-4 py-3 grid grid-cols-2 gap-2">
             {links.map((l) => (
               <NavLink

@@ -1,10 +1,17 @@
 import { useEffect, useState } from "react";
 import { useParams, Link } from "react-router-dom";
 import { Navbar } from "../components/Navbar";
-import { Clock, Flame, Users, Heart, ArrowLeft, ChefHat, Check, Share2, X } from "lucide-react";
+import {
+  Clock, Flame, Users, Heart, ArrowLeft, ChefHat, Check, Share2, X,
+  Minus, Plus, ShoppingCart, Play,
+} from "lucide-react";
 import { motion } from "framer-motion";
-import api, { resolveImageUrl } from "../lib/api";
+import api, { resolveImageUrl, BACKEND } from "../lib/api";
 import { toast } from "sonner";
+import { ChefChat } from "../components/ChefChat";
+import { RemixButtons } from "../components/RemixButtons";
+import { ShoppingList } from "../components/ShoppingList";
+import { burstConfetti } from "../lib/confetti";
 
 export default function RecipeDetail() {
   const { id } = useParams();
@@ -12,6 +19,8 @@ export default function RecipeDetail() {
   const [loading, setLoading] = useState(true);
   const [doneSteps, setDoneSteps] = useState(new Set());
   const [shareLink, setShareLink] = useState(null);
+  const [shopOpen, setShopOpen] = useState(false);
+  const [servingsMultiplier, setServingsMultiplier] = useState(1);
 
   useEffect(() => {
     (async () => {
@@ -30,6 +39,7 @@ export default function RecipeDetail() {
     try {
       const { data } = await api.post(`/recipes/${id}/favorite`);
       setRecipe({ ...recipe, is_favorite: data.is_favorite });
+      if (data.is_favorite) burstConfetti("default");
       toast.success(data.is_favorite ? "Adăugată la favorite" : "Eliminată din favorite");
     } catch {
       toast.error("Ceva nu a mers bine");
@@ -40,9 +50,11 @@ export default function RecipeDetail() {
     try {
       const { data } = await api.post(`/recipes/${id}/share`);
       const url = `${window.location.origin}/r/${data.share_token}`;
-      setShareLink(url);
+      const ogUrl = `${BACKEND}/api/share/${data.share_token}`;
+      setShareLink({ url, ogUrl, token: data.share_token });
       navigator.clipboard.writeText(url).catch(() => {});
-      toast.success("Link copiat în clipboard!");
+      burstConfetti("default");
+      toast.success("Link copiat!");
     } catch {
       toast.error("Nu am putut genera linkul");
     }
@@ -65,7 +77,6 @@ export default function RecipeDetail() {
       </div>
     );
   }
-
   if (!recipe) {
     return (
       <div className="min-h-screen bg-brand-bg">
@@ -78,6 +89,10 @@ export default function RecipeDetail() {
     );
   }
 
+  const baseServ = recipe.servings || 2;
+  const currServ = Math.max(1, Math.round(baseServ * servingsMultiplier));
+  const adjustedCal = Math.round((recipe.calories_per_serving || 0));
+
   return (
     <div className="min-h-screen bg-brand-bg" data-testid="recipe-detail-page">
       <Navbar />
@@ -87,14 +102,17 @@ export default function RecipeDetail() {
           <Link to="/app" className="pill border-2 border-brand-line" data-testid="back-link">
             <ArrowLeft className="w-4 h-4" strokeWidth={2.6} /> Înapoi
           </Link>
-          <button
-            onClick={share}
-            data-testid="share-btn"
-            className="pill bg-brand-blue text-white hover:bg-blue-700"
-          >
-            <Share2 className="w-4 h-4" strokeWidth={2.6} />
-            Distribuie rețeta
-          </button>
+          <div className="flex flex-wrap gap-2">
+            <button onClick={() => setShopOpen(true)} data-testid="shop-list-btn" className="pill border-2 border-brand-line hover:border-brand-orange">
+              <ShoppingCart className="w-4 h-4" strokeWidth={2.6} /> Listă cumpărături
+            </button>
+            <button onClick={share} data-testid="share-btn" className="pill bg-brand-blue text-white hover:bg-blue-700">
+              <Share2 className="w-4 h-4" strokeWidth={2.6} /> Distribuie
+            </button>
+            <Link to={`/cook/${id}`} data-testid="start-cooking-btn" className="pill bg-brand-orange text-white shadow-pop">
+              <Play className="w-4 h-4" strokeWidth={2.6} fill="white" /> Începe să gătești
+            </Link>
+          </div>
         </div>
 
         <motion.div
@@ -132,17 +150,37 @@ export default function RecipeDetail() {
           </div>
         </motion.div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 mb-10">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 mb-6">
           {[
             { icon: Clock, label: "Timp", value: `${recipe.cooking_time_minutes} min` },
-            { icon: Flame, label: "Calorii/porție", value: `${recipe.calories_per_serving}` },
-            { icon: Users, label: "Porții", value: recipe.servings },
+            { icon: Flame, label: "Calorii/porție", value: `${adjustedCal}` },
+            { icon: Users, label: "Porții", value: currServ, slider: true },
             { icon: ChefHat, label: "Dificultate", value: recipe.difficulty },
           ].map((m) => (
             <div key={m.label} className="card-soft p-4 text-center">
               <m.icon className="w-5 h-5 text-brand-orange mx-auto mb-1" strokeWidth={2.6} />
               <div className="text-xs uppercase text-brand-muted tracking-wider">{m.label}</div>
-              <div className="font-display font-bold text-lg capitalize">{m.value}</div>
+              {m.slider ? (
+                <div className="flex items-center gap-2 justify-center mt-1">
+                  <button
+                    onClick={() => setServingsMultiplier(Math.max(0.5, servingsMultiplier - 0.5))}
+                    data-testid="servings-minus"
+                    className="w-6 h-6 rounded-full bg-brand-line grid place-items-center text-xs"
+                  >
+                    <Minus className="w-3 h-3" />
+                  </button>
+                  <div className="font-display font-bold text-lg w-6">{currServ}</div>
+                  <button
+                    onClick={() => setServingsMultiplier(Math.min(4, servingsMultiplier + 0.5))}
+                    data-testid="servings-plus"
+                    className="w-6 h-6 rounded-full bg-brand-line grid place-items-center text-xs"
+                  >
+                    <Plus className="w-3 h-3" />
+                  </button>
+                </div>
+              ) : (
+                <div className="font-display font-bold text-lg capitalize">{m.value}</div>
+              )}
             </div>
           ))}
         </div>
@@ -154,17 +192,20 @@ export default function RecipeDetail() {
           </div>
         )}
 
+        <div className="mb-8">
+          <RemixButtons recipeId={id} />
+        </div>
+
         <div className="grid md:grid-cols-5 gap-6">
           <aside className="md:col-span-2 card-soft p-6 h-fit sticky top-24">
-            <h3 className="font-display font-bold text-xl mb-4">Ingrediente</h3>
+            <h3 className="font-display font-bold text-xl mb-4">Ingrediente (pt {currServ} porții)</h3>
             {recipe.ingredients_used?.length > 0 && (
               <>
                 <div className="text-xs uppercase tracking-widest text-brand-greenDark mb-2">Din ce ai în casă</div>
                 <ul className="space-y-2 mb-4" data-testid="ingredients-used">
                   {recipe.ingredients_used.map((i) => (
                     <li key={i} className="flex items-center gap-2 text-sm">
-                      <span className="w-2 h-2 rounded-full bg-brand-green" />
-                      {i}
+                      <span className="w-2 h-2 rounded-full bg-brand-green" />{i}
                     </li>
                   ))}
                 </ul>
@@ -176,8 +217,7 @@ export default function RecipeDetail() {
                 <ul className="space-y-2" data-testid="ingredients-extra">
                   {recipe.ingredients_extra.map((i) => (
                     <li key={i} className="flex items-center gap-2 text-sm text-brand-muted">
-                      <span className="w-2 h-2 rounded-full bg-brand-line" />
-                      {i}
+                      <span className="w-2 h-2 rounded-full bg-brand-line" />{i}
                     </li>
                   ))}
                 </ul>
@@ -223,39 +263,65 @@ export default function RecipeDetail() {
         </div>
       </main>
 
+      <ChefChat recipeId={id} />
+
+      {shopOpen && (
+        <ShoppingList
+          items={recipe.ingredients_extra || []}
+          title={recipe.title}
+          onClose={() => setShopOpen(false)}
+        />
+      )}
+
       {shareLink && (
         <div className="fixed inset-0 bg-brand-ink/60 backdrop-blur-sm z-50 grid place-items-center p-4" onClick={() => setShareLink(null)}>
           <motion.div
             initial={{ scale: 0.9, opacity: 0 }}
             animate={{ scale: 1, opacity: 1 }}
             onClick={(e) => e.stopPropagation()}
-            className="bg-white rounded-3xl p-6 sm:p-8 max-w-md w-full"
+            className="bg-[var(--brand-card)] rounded-3xl p-6 sm:p-8 max-w-md w-full"
             data-testid="share-link-modal"
           >
             <div className="flex items-center justify-between mb-4">
-              <h3 className="font-display font-bold text-xl">Link de share</h3>
+              <h3 className="font-display font-bold text-xl">Distribuie rețeta</h3>
               <button onClick={() => setShareLink(null)} className="text-brand-muted">
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <p className="text-sm text-brand-muted mb-4">Oricine cu acest link poate vedea rețeta, fără cont.</p>
-            <div className="flex gap-2">
+            <p className="text-sm text-brand-muted mb-3">Link pentru prieteni (preview cu poză apare pe WhatsApp):</p>
+            <div className="flex gap-2 mb-3">
               <input
                 readOnly
-                value={shareLink}
-                className="flex-1 px-4 py-3 rounded-full border-2 border-brand-line bg-brand-bg text-sm"
+                value={shareLink.ogUrl}
+                className="flex-1 px-4 py-3 rounded-full border-2 border-brand-line bg-brand-bg text-xs"
                 data-testid="share-link-input"
               />
               <button
-                onClick={() => {
-                  navigator.clipboard.writeText(shareLink);
-                  toast.success("Copiat!");
-                }}
+                onClick={() => { navigator.clipboard.writeText(shareLink.ogUrl); toast.success("Copiat!"); }}
                 className="pill bg-brand-orange text-white"
               >
                 Copiază
               </button>
             </div>
+            <a
+              href={`${BACKEND}/api/recipes/${id}/share-card.jpg`}
+              download={`cookitup-${id}.jpg`}
+              target="_blank"
+              rel="noopener noreferrer"
+              data-testid="download-share-card"
+              className="block w-full pill justify-center bg-brand-ink text-white mb-3"
+            >
+              📲 Descarcă pentru Instagram Story
+            </a>
+            <a
+              href={`https://wa.me/?text=${encodeURIComponent(`Vezi rețeta asta — ${recipe.title}: ${shareLink.ogUrl}`)}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              data-testid="share-whatsapp"
+              className="block w-full pill justify-center bg-green-500 text-white"
+            >
+              <Share2 className="w-4 h-4" strokeWidth={2.6} /> Trimite pe WhatsApp
+            </a>
           </motion.div>
         </div>
       )}
