@@ -53,7 +53,7 @@ export const ChefChat = ({ recipeId }) => {
       <button
         onClick={() => setOpen(true)}
         data-testid="chef-chat-trigger"
-        className="fixed bottom-6 right-6 z-30 w-14 h-14 rounded-full bg-brand-orange text-white shadow-pop hover:bg-brand-orangeDark grid place-items-center"
+        className="fixed bottom-24 right-6 z-50 w-14 h-14 rounded-full bg-brand-orange text-white shadow-pop hover:bg-brand-orangeDark grid place-items-center"
         title="Întreabă Chef AI"
       >
         <MessageCircle className="w-6 h-6" strokeWidth={2.6} />

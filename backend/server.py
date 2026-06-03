@@ -925,7 +925,6 @@ async def chef_chat(recipe_id: str, body: ChefChatRequest, user: dict = Depends(
     ).with_model("anthropic", "claude-sonnet-4-5-20250929")
 
     # Replay last few messages so the model has context
-    # The library doesn't take pre-history; we concat into the user message instead.
     convo_recap = ""
     for h in history[:-1][-10:]:
         prefix = "User" if h["role"] == "user" else "Chef"
@@ -933,8 +932,12 @@ async def chef_chat(recipe_id: str, body: ChefChatRequest, user: dict = Depends(
 
     full = f"{convo_recap}User: {body.message}\nChef:"
     msg = UserMessage(text=full)
-    response = await chat.send_message(msg)
-    text = (response if isinstance(response, str) else str(response)).strip()
+    try:
+        response = await chat.send_message(msg)
+        text = (response if isinstance(response, str) else str(response)).strip()
+    except Exception as e:
+        logger.warning("Chef chat LLM failed: %s", e)
+        text = "Nu pot răspunde momentan, dar revin imediat! Încearcă din nou în câteva secunde."
 
     assistant_msg = {
         "id": str(uuid.uuid4()),
@@ -1071,6 +1074,8 @@ Răspunde STRICT cu JSON (fără ```):
         "recipe_ids": [rid],
     })
     background_tasks.add_task(_persist_and_update_recipe_image, rid, image_query)
+    # update streak + stats for remix-only users too
+    await _update_user_streak_and_stats(user["id"])
     return {k: recipe_doc[k] for k in recipe_doc if k != "_id"}
 
 
@@ -1341,6 +1346,31 @@ async def startup_event():
         await db.recipes.update_many({}, {"$unset": {"is_favorite": "", "user_id": "", "generation_id": "", "input_ingredients": "", "craving": ""}})
         # ensure all users have onboarded field
         await db.users.update_many({"onboarded": {"$exists": False}}, {"$set": {"onboarded": False}})
+
+        # backfill stats for pre-v3 users (total_generations from generations collection)
+        async for u in db.users.find({"total_generations": {"$in": [None, 0]}}, {"_id": 0, "id": 1}):
+            uid = u.get("id")
+            if not uid:
+                continue
+            count = await db.generations.count_documents({"user_id": uid})
+            if count > 0:
+                # find latest generation date
+                last_gen = await db.generations.find_one(
+                    {"user_id": uid}, {"_id": 0, "created_at": 1}, sort=[("created_at", -1)]
+                )
+                last_date = None
+                if last_gen and last_gen.get("created_at"):
+                    try:
+                        last_date = datetime.fromisoformat(last_gen["created_at"]).date().isoformat()
+                    except Exception:
+                        last_date = None
+                update = {"total_generations": count}
+                if last_date:
+                    update["last_cook_date"] = last_date
+                await db.users.update_one({"id": uid}, {"$set": update})
+                # recompute badges
+                await _check_and_award_badges(uid, count, int((await db.users.find_one({"id": uid})).get("streak_days") or 0))
+
         logger.info("Startup migrations done")
     except Exception as e:
         logger.warning("Startup migration warning: %s", e)
