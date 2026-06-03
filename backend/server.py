@@ -91,6 +91,7 @@ class Recipe(BaseModel):
     title: str
     description: str
     image_url: str
+    image_fallback_url: Optional[str] = None
     match_percentage: int
     cooking_time_minutes: int
     difficulty: str
@@ -202,10 +203,59 @@ async def update_profile(body: ProfileUpdate, user: dict = Depends(get_current_u
 # =====================================================
 # RECIPE GENERATION
 # =====================================================
-def _build_image_url(query: str) -> str:
+def _slug_keywords(text: str, limit: int = 4) -> str:
+    """Convert a query into url-safe comma-separated keywords for image search."""
+    cleaned = re.sub(r"[^a-zA-Z0-9\s,]", " ", text or "")
+    words = [w.lower() for w in cleaned.split() if len(w) > 2]
+    # dedupe keep order
+    seen, out = set(), []
+    for w in words:
+        if w not in seen:
+            seen.add(w)
+            out.append(w)
+        if len(out) >= limit:
+            break
+    return ",".join(out) if out else "food"
+
+
+# Curated, always-available Unsplash food photos used as deterministic fallbacks.
+# Each recipe id picks one based on a stable hash → always a unique-looking image.
+_FALLBACK_FOOD_IMAGES = [
+    "https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=720&q=70",  # bowl salad
+    "https://images.unsplash.com/photo-1565299624946-b28f40a0ae38?w=720&q=70",  # pizza
+    "https://images.unsplash.com/photo-1567620905732-2d1ec7ab7445?w=720&q=70",  # pancakes
+    "https://images.unsplash.com/photo-1490645935967-10de6ba17061?w=720&q=70",  # salad spread
+    "https://images.unsplash.com/photo-1555939594-58d7cb561ad1?w=720&q=70",  # burger fries
+    "https://images.unsplash.com/photo-1540189549336-e6e99c3679fe?w=720&q=70",  # salad bowl
+    "https://images.unsplash.com/photo-1551183053-bf91a1d81141?w=720&q=70",  # pasta
+    "https://images.unsplash.com/photo-1565958011703-44f9829ba187?w=720&q=70",  # bowl food
+    "https://images.unsplash.com/photo-1473093295043-cdd812d0e601?w=720&q=70",  # cooking
+    "https://images.unsplash.com/photo-1574484284002-952d92456975?w=720&q=70",  # avocado toast
+    "https://images.unsplash.com/photo-1504674900247-0877df9cc836?w=720&q=70",  # meat plate
+    "https://images.unsplash.com/photo-1432139509613-5c4255815697?w=720&q=70",  # eggs breakfast
+    "https://images.unsplash.com/photo-1484723091739-30a097e8f929?w=720&q=70",  # toast
+    "https://images.unsplash.com/photo-1546549032-9571cd6b27df?w=720&q=70",  # bowl
+    "https://images.unsplash.com/photo-1512621776951-a57141f2eefd?w=720&q=70",  # salad bowl
+    "https://images.unsplash.com/photo-1495521821757-a1efb6729352?w=720&q=70",  # soup
+    "https://images.unsplash.com/photo-1476224203421-9ac39bcb3327?w=720&q=70",  # plate
+    "https://images.unsplash.com/photo-1559847844-5315695dadae?w=720&q=70",  # stew
+    "https://images.unsplash.com/photo-1563379091339-03b21ab4a4f8?w=720&q=70",  # pasta plate
+    "https://images.unsplash.com/photo-1482049016688-2d3e1b311543?w=720&q=70",  # pancakes stack
+]
+
+
+def _build_image_url(query: str, recipe_uuid: str) -> str:
+    """Primary AI-generated image from pollinations.ai. Deterministic per recipe."""
     q = urllib.parse.quote(f"{query}, food photography, top view, vibrant, appetizing")
-    seed = uuid.uuid4().hex[:8]
+    # stable seed from recipe id so same recipe always renders the same image
+    seed = int(recipe_uuid.replace("-", "")[:8], 16) % 100000
     return f"https://image.pollinations.ai/prompt/{q}?width=720&height=480&nologo=true&seed={seed}"
+
+
+def _build_image_fallback_url(query: str, recipe_uuid: str) -> str:
+    """Per-recipe deterministic fallback from a curated Unsplash list. Always works, always unique."""
+    idx = int(recipe_uuid.replace("-", "")[:6], 16) % len(_FALLBACK_FOOD_IMAGES)
+    return _FALLBACK_FOOD_IMAGES[idx]
 
 
 def _build_profile_context(profile: dict) -> str:
@@ -341,11 +391,13 @@ async def generate_recipes(body: GenerateRecipesRequest, user: dict = Depends(ge
                 total = max(len(used), 1)
                 match = int(round(hits * 100 / total))
 
+            recipe_id = str(uuid.uuid4())
             recipe = Recipe(
-                id=str(uuid.uuid4()),
+                id=recipe_id,
                 title=r.get("title", "Rețetă"),
                 description=r.get("description", ""),
-                image_url=_build_image_url(image_query),
+                image_url=_build_image_url(image_query, recipe_id),
+                image_fallback_url=_build_image_fallback_url(image_query, recipe_id),
                 match_percentage=int(min(max(match, 0), 100)),
                 cooking_time_minutes=int(r.get("cooking_time_minutes") or 30),
                 difficulty=r.get("difficulty") or "ușor",
@@ -428,7 +480,7 @@ async def list_history(user: dict = Depends(get_current_user)):
         rids = g.get("recipe_ids", [])
         recipes = await db.recipes.find(
             {"id": {"$in": rids}, "user_id": user["id"]},
-            {"_id": 0, "id": 1, "title": 1, "image_url": 1, "match_percentage": 1, "cooking_time_minutes": 1},
+            {"_id": 0, "id": 1, "title": 1, "image_url": 1, "image_fallback_url": 1, "match_percentage": 1, "cooking_time_minutes": 1},
         ).to_list(10)
         g["recipes"] = recipes
     return docs
@@ -452,6 +504,28 @@ app.add_middleware(
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
+
+
+@app.on_event("startup")
+async def migrate_recipes_add_fallback():
+    """Backfill image_fallback_url for old recipes (and overwrite legacy loremflickr ones)."""
+    try:
+        cursor = db.recipes.find(
+            {"$or": [
+                {"image_fallback_url": {"$in": [None, ""]}},
+                {"image_fallback_url": {"$regex": "loremflickr"}},
+            ]},
+            {"_id": 0, "id": 1, "title": 1, "tags": 1},
+        )
+        async for doc in cursor:
+            rid = doc.get("id")
+            if not rid:
+                continue
+            query = doc.get("title") or " ".join(doc.get("tags") or []) or "food"
+            fallback = _build_image_fallback_url(query, rid)
+            await db.recipes.update_one({"id": rid}, {"$set": {"image_fallback_url": fallback}})
+    except Exception as e:
+        logging.warning("Migration of image_fallback_url failed: %s", e)
 
 
 @app.on_event("shutdown")

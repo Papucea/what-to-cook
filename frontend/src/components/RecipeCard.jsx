@@ -18,8 +18,10 @@ export const RecipeCard = ({ recipe, isFavorite, onToggleFavorite, index = 0 }) 
           className="w-full h-full object-cover"
           loading="lazy"
           onError={(e) => {
-            e.currentTarget.src =
-              "https://images.unsplash.com/photo-1490645935967-10de6ba17061?w=720&q=70";
+            const fb = recipe.image_fallback_url;
+            if (fb && e.currentTarget.src !== fb) {
+              e.currentTarget.src = fb;
+            }
           }}
         />
         <div className="absolute top-3 left-3 pill bg-white/90 text-brand-ink text-xs">

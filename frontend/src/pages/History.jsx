@@ -97,7 +97,10 @@ export default function History() {
                         alt={r.title}
                         className="w-14 h-14 rounded-xl object-cover"
                         onError={(e) => {
-                          e.currentTarget.src = "https://images.unsplash.com/photo-1490645935967-10de6ba17061?w=200&q=60";
+                          const fb = r.image_fallback_url;
+                          if (fb && e.currentTarget.src !== fb) {
+                            e.currentTarget.src = fb;
+                          }
                         }}
                       />
                       <div className="min-w-0">

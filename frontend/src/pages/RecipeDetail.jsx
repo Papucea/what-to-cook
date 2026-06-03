@@ -86,7 +86,10 @@ export default function RecipeDetail() {
               alt={recipe.title}
               className="w-full h-full object-cover"
               onError={(e) => {
-                e.currentTarget.src = "https://images.unsplash.com/photo-1490645935967-10de6ba17061?w=1200&q=70";
+                const fb = recipe.image_fallback_url;
+                if (fb && e.currentTarget.src !== fb) {
+                  e.currentTarget.src = fb;
+                }
               }}
             />
             <div className="absolute inset-0 bg-gradient-to-t from-brand-ink/80 via-brand-ink/20 to-transparent" />
