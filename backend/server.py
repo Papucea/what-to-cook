@@ -1,4 +1,4 @@
-from fastapi import FastAPI, APIRouter, HTTPException, Depends, Response, Header, Query
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, Response, Header, Query, BackgroundTasks
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.responses import RedirectResponse
 from dotenv import load_dotenv
@@ -363,6 +363,18 @@ async def _persist_recipe_image_async(recipe_id: str, query: str) -> str:
     return await asyncio.to_thread(_persist_recipe_image, recipe_id, query)
 
 
+async def _persist_and_update_recipe_image(recipe_id: str, query: str) -> None:
+    """Background task: persist image and update the recipe doc's storage_path."""
+    try:
+        stored = await asyncio.to_thread(_persist_recipe_image, recipe_id, query)
+        if stored:
+            await db.recipes.update_one({"id": recipe_id}, {"$set": {"image_storage_path": stored}})
+        else:
+            logger.warning("Image persistence failed for recipe %s (no storage path)", recipe_id)
+    except Exception as e:
+        logger.exception("Background image persistence error for %s: %s", recipe_id, e)
+
+
 # =====================================================
 # RECIPE GENERATION
 # =====================================================
@@ -478,16 +490,17 @@ Răspunde STRICT cu acest JSON (fără ``` și fără explicații):
     return recipes
 
 
-def _recipe_image_url(recipe_id: str, has_stored: bool, query: str) -> str:
-    """Frontend always hits our endpoint; we resolve internally."""
-    if has_stored:
-        return f"/api/files/recipes/{recipe_id}.jpg"
-    # if no storage, point directly to pollinations as primary; frontend will fallback on error
-    return _pollinations_url(query, recipe_id)
+def _recipe_image_url(recipe_id: str) -> str:
+    """Frontend always hits our endpoint; we resolve internally (storage hit OR redirect to pollinations)."""
+    return f"/api/files/recipes/{recipe_id}.jpg"
 
 
 @api_router.post("/recipes/generate", response_model=GenerateRecipesResponse)
-async def generate_recipes(body: GenerateRecipesRequest, user: dict = Depends(get_current_user)):
+async def generate_recipes(
+    body: GenerateRecipesRequest,
+    background_tasks: BackgroundTasks,
+    user: dict = Depends(get_current_user),
+):
     if not user.get("onboarded"):
         raise HTTPException(status_code=403, detail="Completează-ți profilul mai întâi")
 
@@ -500,8 +513,7 @@ async def generate_recipes(body: GenerateRecipesRequest, user: dict = Depends(ge
     gen_id = str(uuid.uuid4())
     user_ingredients_lower = {i.strip().lower() for i in body.ingredients}
 
-    # First pass: build recipe metadata
-    prepared = []
+    out: List[Recipe] = []
     for r in raw_recipes[:3]:
         image_query = r.get("image_query") or r.get("title", "delicious food")
         used = r.get("ingredients_used") or []
@@ -511,41 +523,21 @@ async def generate_recipes(body: GenerateRecipesRequest, user: dict = Depends(ge
             total = max(len(used), 1)
             match = int(round(hits * 100 / total))
         rid = str(uuid.uuid4())
-        prepared.append({
-            "id": rid,
-            "image_query": image_query,
-            "raw": r,
-            "used": used,
-            "match": match,
-        })
-
-    # Persist images in parallel
-    image_paths = await asyncio.gather(
-        *[_persist_recipe_image_async(p["id"], p["image_query"]) for p in prepared],
-        return_exceptions=False,
-    )
-
-    out: List[Recipe] = []
-    for p, stored_path in zip(prepared, image_paths):
-        r = p["raw"]
-        rid = p["id"]
-        has_stored = bool(stored_path)
-        img_url = _recipe_image_url(rid, has_stored, p["image_query"])
 
         recipe_doc = {
             "id": rid,
             "title": r.get("title", "Rețetă"),
             "description": r.get("description", ""),
-            "image_url": img_url,
+            "image_url": _recipe_image_url(rid),
             "image_fallback_url": _unsplash_fallback(rid),
-            "image_storage_path": stored_path or None,
-            "image_query": p["image_query"],
-            "match_percentage": int(min(max(p["match"], 0), 100)),
+            "image_storage_path": None,
+            "image_query": image_query,
+            "match_percentage": int(min(max(match, 0), 100)),
             "cooking_time_minutes": int(r.get("cooking_time_minutes") or 30),
             "difficulty": r.get("difficulty") or "ușor",
             "servings": int(r.get("servings") or 2),
             "calories_per_serving": int(r.get("calories_per_serving") or 400),
-            "ingredients_used": p["used"],
+            "ingredients_used": used,
             "ingredients_extra": r.get("ingredients_extra") or [],
             "steps": r.get("steps") or [],
             "tags": r.get("tags") or [],
@@ -557,6 +549,9 @@ async def generate_recipes(body: GenerateRecipesRequest, user: dict = Depends(ge
         }
         await db.recipes.insert_one(recipe_doc)
         out.append(Recipe(**{k: recipe_doc[k] for k in Recipe.model_fields.keys() if k in recipe_doc}))
+
+        # Schedule image persistence in background — DON'T block response
+        background_tasks.add_task(_persist_and_update_recipe_image, rid, image_query)
 
     if not out:
         raise HTTPException(status_code=500, detail="Nu am putut genera rețete valide")
@@ -572,10 +567,13 @@ async def generate_recipes(body: GenerateRecipesRequest, user: dict = Depends(ge
     return GenerateRecipesResponse(generation_id=gen_id, recipes=out)
 
 
-# --- recipe image endpoint (public, image bytes from storage) ---
+# --- recipe image endpoint (public, image bytes from storage; redirect to live source while pending) ---
 @app.get("/api/files/recipes/{recipe_id}.jpg")
 async def get_recipe_image(recipe_id: str):
-    doc = await db.recipes.find_one({"id": recipe_id}, {"_id": 0, "image_storage_path": 1, "image_query": 1, "image_fallback_url": 1})
+    doc = await db.recipes.find_one(
+        {"id": recipe_id},
+        {"_id": 0, "image_storage_path": 1, "image_query": 1, "title": 1, "image_fallback_url": 1},
+    )
     if not doc:
         raise HTTPException(status_code=404, detail="Not found")
     path = doc.get("image_storage_path")
@@ -583,10 +581,15 @@ async def get_recipe_image(recipe_id: str):
         got = await asyncio.to_thread(storage_get, path)
         if got:
             content, ctype = got
-            return Response(content=content, media_type=ctype or "image/jpeg", headers={"Cache-Control": "public, max-age=31536000, immutable"})
-    # storage miss -> redirect to fallback so the image still loads
-    fb = doc.get("image_fallback_url") or _unsplash_fallback(recipe_id)
-    return RedirectResponse(url=fb, status_code=302)
+            return Response(
+                content=content,
+                media_type=ctype or "image/jpeg",
+                headers={"Cache-Control": "public, max-age=31536000, immutable"},
+            )
+    # Storage not ready yet (background task pending) or upload failed.
+    # Redirect to pollinations.ai (live, deterministic per recipe). Frontend onError still falls back to image_fallback_url.
+    query = doc.get("image_query") or doc.get("title") or "food"
+    return RedirectResponse(url=_pollinations_url(query, recipe_id), status_code=302)
 
 
 # =====================================================
