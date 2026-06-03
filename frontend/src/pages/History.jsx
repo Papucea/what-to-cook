@@ -1,9 +1,9 @@
-import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { Navbar } from "../components/Navbar";
 import { History as HistoryIcon, Clock } from "lucide-react";
-import api from "../lib/api";
+import api, { resolveImageUrl } from "../lib/api";
 import { motion } from "framer-motion";
+import { useEffect, useState } from "react";
 
 export default function History() {
   const [items, setItems] = useState([]);
@@ -93,7 +93,7 @@ export default function History() {
                       className="flex items-center gap-3 p-2 rounded-2xl hover:bg-brand-line/40 transition-colors"
                     >
                       <img
-                        src={r.image_url}
+                        src={resolveImageUrl(r.image_url)}
                         alt={r.title}
                         className="w-14 h-14 rounded-xl object-cover"
                         onError={(e) => {

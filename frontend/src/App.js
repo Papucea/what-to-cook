@@ -10,11 +10,13 @@ import RecipeDetail from "@/pages/RecipeDetail";
 import Favorites from "@/pages/Favorites";
 import Profile from "@/pages/Profile";
 import History from "@/pages/History";
+import PublicRecipe from "@/pages/PublicRecipe";
 
 const LandingOrApp = () => {
   const { user, loading } = useAuth();
   if (loading) return null;
-  return user ? <Navigate to="/app" replace /> : <Landing />;
+  if (!user) return <Landing />;
+  return <Navigate to={user.onboarded ? "/app" : "/onboarding"} replace />;
 };
 
 function App() {
@@ -27,46 +29,20 @@ function App() {
             <Route path="/" element={<LandingOrApp />} />
             <Route path="/login" element={<Auth mode="login" />} />
             <Route path="/register" element={<Auth mode="register" />} />
+            <Route path="/r/:token" element={<PublicRecipe />} />
             <Route
-              path="/app"
+              path="/onboarding"
               element={
-                <ProtectedRoute>
-                  <Dashboard />
+                <ProtectedRoute requireOnboarded={false}>
+                  <Profile onboarding />
                 </ProtectedRoute>
               }
             />
-            <Route
-              path="/recipe/:id"
-              element={
-                <ProtectedRoute>
-                  <RecipeDetail />
-                </ProtectedRoute>
-              }
-            />
-            <Route
-              path="/favorites"
-              element={
-                <ProtectedRoute>
-                  <Favorites />
-                </ProtectedRoute>
-              }
-            />
-            <Route
-              path="/history"
-              element={
-                <ProtectedRoute>
-                  <History />
-                </ProtectedRoute>
-              }
-            />
-            <Route
-              path="/profile"
-              element={
-                <ProtectedRoute>
-                  <Profile />
-                </ProtectedRoute>
-              }
-            />
+            <Route path="/app" element={<ProtectedRoute><Dashboard /></ProtectedRoute>} />
+            <Route path="/recipe/:id" element={<ProtectedRoute><RecipeDetail /></ProtectedRoute>} />
+            <Route path="/favorites" element={<ProtectedRoute><Favorites /></ProtectedRoute>} />
+            <Route path="/history" element={<ProtectedRoute><History /></ProtectedRoute>} />
+            <Route path="/profile" element={<ProtectedRoute><Profile /></ProtectedRoute>} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
         </BrowserRouter>

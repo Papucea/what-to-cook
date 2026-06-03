@@ -17,13 +17,14 @@ export default function Auth({ mode }) {
     setLoading(true);
     try {
       if (isLogin) {
-        await login(form.email, form.password);
+        const u = await login(form.email, form.password);
         toast.success("Bine ai revenit!");
+        navigate(u.onboarded ? "/app" : "/onboarding");
       } else {
         await register(form.name, form.email, form.password);
-        toast.success("Cont creat cu succes!");
+        toast.success("Cont creat! Hai să completăm profilul.");
+        navigate("/onboarding");
       }
-      navigate("/app");
     } catch (err) {
       const detail = err?.response?.data?.detail || "Ceva nu a mers bine";
       toast.error(detail);
@@ -34,7 +35,6 @@ export default function Auth({ mode }) {
 
   return (
     <div className="min-h-screen grid lg:grid-cols-2" data-testid="auth-page">
-      {/* LEFT - form */}
       <div className="flex items-center justify-center p-6 sm:p-12 bg-brand-bg">
         <motion.div
           initial={{ opacity: 0, y: 16 }}
@@ -120,7 +120,6 @@ export default function Auth({ mode }) {
         </motion.div>
       </div>
 
-      {/* RIGHT - image */}
       <div className="hidden lg:block relative overflow-hidden">
         <img
           src="https://images.unsplash.com/photo-1556910103-1c02745aae4d?w=1200&q=80"

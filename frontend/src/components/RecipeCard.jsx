@@ -1,6 +1,7 @@
 import { Link } from "react-router-dom";
 import { Clock, Flame, Users, Heart } from "lucide-react";
 import { motion } from "framer-motion";
+import { resolveImageUrl } from "../lib/api";
 
 export const RecipeCard = ({ recipe, isFavorite, onToggleFavorite, index = 0 }) => {
   return (
@@ -13,7 +14,7 @@ export const RecipeCard = ({ recipe, isFavorite, onToggleFavorite, index = 0 }) 
     >
       <div className="relative h-48 overflow-hidden bg-brand-line">
         <img
-          src={recipe.image_url}
+          src={resolveImageUrl(recipe.image_url)}
           alt={recipe.title}
           className="w-full h-full object-cover"
           loading="lazy"

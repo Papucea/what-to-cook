@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
 import { useParams, Link } from "react-router-dom";
 import { Navbar } from "../components/Navbar";
-import { Clock, Flame, Users, Heart, ArrowLeft, ChefHat, Check } from "lucide-react";
+import { Clock, Flame, Users, Heart, ArrowLeft, ChefHat, Check, Share2, X } from "lucide-react";
 import { motion } from "framer-motion";
-import api from "../lib/api";
+import api, { resolveImageUrl } from "../lib/api";
 import { toast } from "sonner";
 
 export default function RecipeDetail() {
@@ -11,6 +11,7 @@ export default function RecipeDetail() {
   const [recipe, setRecipe] = useState(null);
   const [loading, setLoading] = useState(true);
   const [doneSteps, setDoneSteps] = useState(new Set());
+  const [shareLink, setShareLink] = useState(null);
 
   useEffect(() => {
     (async () => {
@@ -32,6 +33,18 @@ export default function RecipeDetail() {
       toast.success(data.is_favorite ? "Adăugată la favorite" : "Eliminată din favorite");
     } catch {
       toast.error("Ceva nu a mers bine");
+    }
+  };
+
+  const share = async () => {
+    try {
+      const { data } = await api.post(`/recipes/${id}/share`);
+      const url = `${window.location.origin}/r/${data.share_token}`;
+      setShareLink(url);
+      navigator.clipboard.writeText(url).catch(() => {});
+      toast.success("Link copiat în clipboard!");
+    } catch {
+      toast.error("Nu am putut genera linkul");
     }
   };
 
@@ -70,11 +83,20 @@ export default function RecipeDetail() {
       <Navbar />
 
       <main className="max-w-5xl mx-auto px-4 sm:px-6 py-8">
-        <Link to="/app" className="pill border-2 border-brand-line mb-6 inline-flex" data-testid="back-link">
-          <ArrowLeft className="w-4 h-4" strokeWidth={2.6} /> Înapoi
-        </Link>
+        <div className="flex items-center justify-between flex-wrap gap-2 mb-6">
+          <Link to="/app" className="pill border-2 border-brand-line" data-testid="back-link">
+            <ArrowLeft className="w-4 h-4" strokeWidth={2.6} /> Înapoi
+          </Link>
+          <button
+            onClick={share}
+            data-testid="share-btn"
+            className="pill bg-brand-blue text-white hover:bg-blue-700"
+          >
+            <Share2 className="w-4 h-4" strokeWidth={2.6} />
+            Distribuie rețeta
+          </button>
+        </div>
 
-        {/* Hero */}
         <motion.div
           initial={{ opacity: 0, y: 12 }}
           animate={{ opacity: 1, y: 0 }}
@@ -82,14 +104,12 @@ export default function RecipeDetail() {
         >
           <div className="h-72 sm:h-96 relative">
             <img
-              src={recipe.image_url}
+              src={resolveImageUrl(recipe.image_url)}
               alt={recipe.title}
               className="w-full h-full object-cover"
               onError={(e) => {
                 const fb = recipe.image_fallback_url;
-                if (fb && e.currentTarget.src !== fb) {
-                  e.currentTarget.src = fb;
-                }
+                if (fb && e.currentTarget.src !== fb) e.currentTarget.src = fb;
               }}
             />
             <div className="absolute inset-0 bg-gradient-to-t from-brand-ink/80 via-brand-ink/20 to-transparent" />
@@ -112,7 +132,6 @@ export default function RecipeDetail() {
           </div>
         </motion.div>
 
-        {/* meta */}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 mb-10">
           {[
             { icon: Clock, label: "Timp", value: `${recipe.cooking_time_minutes} min` },
@@ -130,15 +149,12 @@ export default function RecipeDetail() {
 
         {recipe.nutrition_note && (
           <div className="card-soft p-5 mb-8 bg-brand-yellow/10 border-brand-yellow/40" data-testid="nutrition-note">
-            <div className="text-xs uppercase tracking-widest text-brand-orangeDark font-bold mb-1">
-              Notă nutrițională
-            </div>
+            <div className="text-xs uppercase tracking-widest text-brand-orangeDark font-bold mb-1">Notă nutrițională</div>
             <p className="text-brand-ink">{recipe.nutrition_note}</p>
           </div>
         )}
 
         <div className="grid md:grid-cols-5 gap-6">
-          {/* Ingredients */}
           <aside className="md:col-span-2 card-soft p-6 h-fit sticky top-24">
             <h3 className="font-display font-bold text-xl mb-4">Ingrediente</h3>
             {recipe.ingredients_used?.length > 0 && (
@@ -176,7 +192,6 @@ export default function RecipeDetail() {
             )}
           </aside>
 
-          {/* Steps */}
           <div className="md:col-span-3">
             <h3 className="font-display font-bold text-xl mb-4">Pas cu pas</h3>
             <ol className="space-y-4" data-testid="recipe-steps">
@@ -188,9 +203,7 @@ export default function RecipeDetail() {
                     initial={{ opacity: 0, x: -10 }}
                     animate={{ opacity: 1, x: 0 }}
                     transition={{ delay: idx * 0.05 }}
-                    className={`card-soft p-5 flex gap-4 cursor-pointer transition-all ${
-                      done ? "opacity-60" : ""
-                    }`}
+                    className={`card-soft p-5 flex gap-4 cursor-pointer transition-all ${done ? "opacity-60" : ""}`}
                     onClick={() => toggleStep(idx)}
                     data-testid={`step-${idx}`}
                   >
@@ -209,6 +222,43 @@ export default function RecipeDetail() {
           </div>
         </div>
       </main>
+
+      {shareLink && (
+        <div className="fixed inset-0 bg-brand-ink/60 backdrop-blur-sm z-50 grid place-items-center p-4" onClick={() => setShareLink(null)}>
+          <motion.div
+            initial={{ scale: 0.9, opacity: 0 }}
+            animate={{ scale: 1, opacity: 1 }}
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-3xl p-6 sm:p-8 max-w-md w-full"
+            data-testid="share-link-modal"
+          >
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="font-display font-bold text-xl">Link de share</h3>
+              <button onClick={() => setShareLink(null)} className="text-brand-muted">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <p className="text-sm text-brand-muted mb-4">Oricine cu acest link poate vedea rețeta, fără cont.</p>
+            <div className="flex gap-2">
+              <input
+                readOnly
+                value={shareLink}
+                className="flex-1 px-4 py-3 rounded-full border-2 border-brand-line bg-brand-bg text-sm"
+                data-testid="share-link-input"
+              />
+              <button
+                onClick={() => {
+                  navigator.clipboard.writeText(shareLink);
+                  toast.success("Copiat!");
+                }}
+                className="pill bg-brand-orange text-white"
+              >
+                Copiază
+              </button>
+            </div>
+          </motion.div>
+        </div>
+      )}
     </div>
   );
 }

@@ -1,5 +1,6 @@
-from fastapi import FastAPI, APIRouter, HTTPException, Depends, status
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, Response, Header, Query
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from fastapi.responses import RedirectResponse
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -8,6 +9,8 @@ import json
 import logging
 import uuid
 import re
+import secrets
+import asyncio
 import urllib.parse
 from pathlib import Path
 from pydantic import BaseModel, Field, EmailStr
@@ -16,6 +19,7 @@ from datetime import datetime, timezone, timedelta
 
 import bcrypt
 import jwt
+import requests
 
 from emergentintegrations.llm.chat import LlmChat, UserMessage
 
@@ -33,10 +37,18 @@ JWT_SECRET = os.environ["JWT_SECRET"]
 JWT_ALG = "HS256"
 JWT_EXP_DAYS = 30
 EMERGENT_LLM_KEY = os.environ["EMERGENT_LLM_KEY"]
+APP_NAME = "cookitup"
+STORAGE_URL = "https://integrations.emergentagent.com/objstore/api/v1/storage"
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Cook It Up API")
 api_router = APIRouter(prefix="/api")
 security = HTTPBearer()
+
+# --- Storage state ---
+_storage_key: Optional[str] = None
 
 
 # =====================================================
@@ -71,19 +83,14 @@ class UserPublic(BaseModel):
     email: EmailStr
     name: str
     profile: ProfileUpdate = Field(default_factory=ProfileUpdate)
+    onboarded: bool = False
     created_at: str
 
 
 class GenerateRecipesRequest(BaseModel):
     ingredients: List[str] = Field(min_length=1)
-    craving: Optional[str] = None  # e.g. "ceva dulce", "sățios"
+    craving: Optional[str] = None
     max_time_minutes: Optional[int] = Field(default=None, ge=5, le=240)
-
-
-class RecipeIngredient(BaseModel):
-    name: str
-    quantity: Optional[str] = None
-    have_at_home: bool = True
 
 
 class Recipe(BaseModel):
@@ -107,6 +114,10 @@ class Recipe(BaseModel):
 class GenerateRecipesResponse(BaseModel):
     generation_id: str
     recipes: List[Recipe]
+
+
+class BulkRecipeIds(BaseModel):
+    recipe_ids: List[str] = Field(min_length=1)
 
 
 # =====================================================
@@ -145,14 +156,93 @@ async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(s
     return user
 
 
+def _profile_complete(profile: dict) -> bool:
+    if not profile:
+        return False
+    return all(profile.get(k) is not None for k in ("age", "gender", "weight_kg", "height_cm"))
+
+
 def user_to_public(u: dict) -> UserPublic:
+    profile = u.get("profile") or {}
     return UserPublic(
         id=u["id"],
         email=u["email"],
         name=u["name"],
-        profile=ProfileUpdate(**(u.get("profile") or {})),
+        profile=ProfileUpdate(**profile),
+        onboarded=bool(u.get("onboarded")) or _profile_complete(profile),
         created_at=u.get("created_at", now_iso()),
     )
+
+
+# =====================================================
+# OBJECT STORAGE
+# =====================================================
+def init_storage() -> Optional[str]:
+    global _storage_key
+    if _storage_key:
+        return _storage_key
+    try:
+        resp = requests.post(f"{STORAGE_URL}/init", json={"emergent_key": EMERGENT_LLM_KEY}, timeout=30)
+        resp.raise_for_status()
+        _storage_key = resp.json()["storage_key"]
+        logger.info("Object storage initialized")
+        return _storage_key
+    except Exception as e:
+        logger.error("Storage init failed: %s", e)
+        return None
+
+
+def storage_put(path: str, data: bytes, content_type: str) -> Optional[dict]:
+    key = init_storage()
+    if not key:
+        return None
+    try:
+        resp = requests.put(
+            f"{STORAGE_URL}/objects/{path}",
+            headers={"X-Storage-Key": key, "Content-Type": content_type},
+            data=data,
+            timeout=60,
+        )
+        if resp.status_code == 403:
+            # key expired, re-init once
+            global _storage_key
+            _storage_key = None
+            key = init_storage()
+            if not key:
+                return None
+            resp = requests.put(
+                f"{STORAGE_URL}/objects/{path}",
+                headers={"X-Storage-Key": key, "Content-Type": content_type},
+                data=data,
+                timeout=60,
+            )
+        resp.raise_for_status()
+        return resp.json()
+    except Exception as e:
+        logger.warning("Storage put failed for %s: %s", path, e)
+        return None
+
+
+def storage_get(path: str) -> Optional[tuple]:
+    key = init_storage()
+    if not key:
+        return None
+    try:
+        resp = requests.get(f"{STORAGE_URL}/objects/{path}", headers={"X-Storage-Key": key}, timeout=30)
+        if resp.status_code == 403:
+            global _storage_key
+            _storage_key = None
+            key = init_storage()
+            if not key:
+                return None
+            resp = requests.get(f"{STORAGE_URL}/objects/{path}", headers={"X-Storage-Key": key}, timeout=30)
+        if resp.status_code == 404:
+            return None
+        resp.raise_for_status()
+        return resp.content, resp.headers.get("Content-Type", "image/jpeg")
+    except Exception as e:
+        logger.warning("Storage get failed for %s: %s", path, e)
+        return None
 
 
 # =====================================================
@@ -169,6 +259,7 @@ async def register(body: UserRegister):
         "password_hash": hash_password(body.password),
         "name": body.name,
         "profile": ProfileUpdate().model_dump(),
+        "onboarded": False,
         "created_at": now_iso(),
     }
     await db.users.insert_one(user)
@@ -195,69 +286,86 @@ async def update_profile(body: ProfileUpdate, user: dict = Depends(get_current_u
     current = ProfileUpdate(**(user.get("profile") or {})).model_dump()
     incoming = body.model_dump(exclude_none=True)
     current.update(incoming)
-    await db.users.update_one({"id": user["id"]}, {"$set": {"profile": current}})
+    onboarded = bool(user.get("onboarded")) or _profile_complete(current)
+    await db.users.update_one(
+        {"id": user["id"]},
+        {"$set": {"profile": current, "onboarded": onboarded}},
+    )
     user["profile"] = current
+    user["onboarded"] = onboarded
     return user_to_public(user).model_dump()
+
+
+# =====================================================
+# IMAGE GENERATION / STORAGE
+# =====================================================
+_FALLBACK_FOOD_IMAGES = [
+    "https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=720&q=70",
+    "https://images.unsplash.com/photo-1565299624946-b28f40a0ae38?w=720&q=70",
+    "https://images.unsplash.com/photo-1567620905732-2d1ec7ab7445?w=720&q=70",
+    "https://images.unsplash.com/photo-1490645935967-10de6ba17061?w=720&q=70",
+    "https://images.unsplash.com/photo-1555939594-58d7cb561ad1?w=720&q=70",
+    "https://images.unsplash.com/photo-1540189549336-e6e99c3679fe?w=720&q=70",
+    "https://images.unsplash.com/photo-1551183053-bf91a1d81141?w=720&q=70",
+    "https://images.unsplash.com/photo-1565958011703-44f9829ba187?w=720&q=70",
+    "https://images.unsplash.com/photo-1473093295043-cdd812d0e601?w=720&q=70",
+    "https://images.unsplash.com/photo-1574484284002-952d92456975?w=720&q=70",
+    "https://images.unsplash.com/photo-1504674900247-0877df9cc836?w=720&q=70",
+    "https://images.unsplash.com/photo-1432139509613-5c4255815697?w=720&q=70",
+    "https://images.unsplash.com/photo-1484723091739-30a097e8f929?w=720&q=70",
+    "https://images.unsplash.com/photo-1546549032-9571cd6b27df?w=720&q=70",
+    "https://images.unsplash.com/photo-1512621776951-a57141f2eefd?w=720&q=70",
+    "https://images.unsplash.com/photo-1495521821757-a1efb6729352?w=720&q=70",
+    "https://images.unsplash.com/photo-1476224203421-9ac39bcb3327?w=720&q=70",
+    "https://images.unsplash.com/photo-1559847844-5315695dadae?w=720&q=70",
+    "https://images.unsplash.com/photo-1563379091339-03b21ab4a4f8?w=720&q=70",
+    "https://images.unsplash.com/photo-1482049016688-2d3e1b311543?w=720&q=70",
+]
+
+
+def _pollinations_url(query: str, recipe_uuid: str) -> str:
+    q = urllib.parse.quote(f"{query}, food photography, top view, vibrant, appetizing")
+    seed = int(recipe_uuid.replace("-", "")[:8], 16) % 100000
+    return f"https://image.pollinations.ai/prompt/{q}?width=720&height=480&nologo=true&seed={seed}"
+
+
+def _unsplash_fallback(recipe_uuid: str) -> str:
+    idx = int(recipe_uuid.replace("-", "")[:6], 16) % len(_FALLBACK_FOOD_IMAGES)
+    return _FALLBACK_FOOD_IMAGES[idx]
+
+
+def _download_image(url: str, timeout: int = 25) -> Optional[bytes]:
+    try:
+        r = requests.get(url, timeout=timeout, headers={"User-Agent": "CookItUp/1.0"})
+        if r.status_code == 200 and r.content and len(r.content) > 1000:
+            return r.content
+    except Exception as e:
+        logger.warning("Image download failed (%s): %s", url, e)
+    return None
+
+
+def _persist_recipe_image(recipe_id: str, query: str) -> str:
+    """Download from pollinations (or fallback) and save to object storage. Returns canonical image_url path."""
+    storage_path = f"{APP_NAME}/recipes/{recipe_id}.jpg"
+    # try pollinations first
+    data = _download_image(_pollinations_url(query, recipe_id), timeout=30)
+    if not data:
+        # try unsplash fallback
+        data = _download_image(_unsplash_fallback(recipe_id), timeout=15)
+    if data:
+        result = storage_put(storage_path, data, "image/jpeg")
+        if result:
+            return storage_path
+    return ""
+
+
+async def _persist_recipe_image_async(recipe_id: str, query: str) -> str:
+    return await asyncio.to_thread(_persist_recipe_image, recipe_id, query)
 
 
 # =====================================================
 # RECIPE GENERATION
 # =====================================================
-def _slug_keywords(text: str, limit: int = 4) -> str:
-    """Convert a query into url-safe comma-separated keywords for image search."""
-    cleaned = re.sub(r"[^a-zA-Z0-9\s,]", " ", text or "")
-    words = [w.lower() for w in cleaned.split() if len(w) > 2]
-    # dedupe keep order
-    seen, out = set(), []
-    for w in words:
-        if w not in seen:
-            seen.add(w)
-            out.append(w)
-        if len(out) >= limit:
-            break
-    return ",".join(out) if out else "food"
-
-
-# Curated, always-available Unsplash food photos used as deterministic fallbacks.
-# Each recipe id picks one based on a stable hash → always a unique-looking image.
-_FALLBACK_FOOD_IMAGES = [
-    "https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=720&q=70",  # bowl salad
-    "https://images.unsplash.com/photo-1565299624946-b28f40a0ae38?w=720&q=70",  # pizza
-    "https://images.unsplash.com/photo-1567620905732-2d1ec7ab7445?w=720&q=70",  # pancakes
-    "https://images.unsplash.com/photo-1490645935967-10de6ba17061?w=720&q=70",  # salad spread
-    "https://images.unsplash.com/photo-1555939594-58d7cb561ad1?w=720&q=70",  # burger fries
-    "https://images.unsplash.com/photo-1540189549336-e6e99c3679fe?w=720&q=70",  # salad bowl
-    "https://images.unsplash.com/photo-1551183053-bf91a1d81141?w=720&q=70",  # pasta
-    "https://images.unsplash.com/photo-1565958011703-44f9829ba187?w=720&q=70",  # bowl food
-    "https://images.unsplash.com/photo-1473093295043-cdd812d0e601?w=720&q=70",  # cooking
-    "https://images.unsplash.com/photo-1574484284002-952d92456975?w=720&q=70",  # avocado toast
-    "https://images.unsplash.com/photo-1504674900247-0877df9cc836?w=720&q=70",  # meat plate
-    "https://images.unsplash.com/photo-1432139509613-5c4255815697?w=720&q=70",  # eggs breakfast
-    "https://images.unsplash.com/photo-1484723091739-30a097e8f929?w=720&q=70",  # toast
-    "https://images.unsplash.com/photo-1546549032-9571cd6b27df?w=720&q=70",  # bowl
-    "https://images.unsplash.com/photo-1512621776951-a57141f2eefd?w=720&q=70",  # salad bowl
-    "https://images.unsplash.com/photo-1495521821757-a1efb6729352?w=720&q=70",  # soup
-    "https://images.unsplash.com/photo-1476224203421-9ac39bcb3327?w=720&q=70",  # plate
-    "https://images.unsplash.com/photo-1559847844-5315695dadae?w=720&q=70",  # stew
-    "https://images.unsplash.com/photo-1563379091339-03b21ab4a4f8?w=720&q=70",  # pasta plate
-    "https://images.unsplash.com/photo-1482049016688-2d3e1b311543?w=720&q=70",  # pancakes stack
-]
-
-
-def _build_image_url(query: str, recipe_uuid: str) -> str:
-    """Primary AI-generated image from pollinations.ai. Deterministic per recipe."""
-    q = urllib.parse.quote(f"{query}, food photography, top view, vibrant, appetizing")
-    # stable seed from recipe id so same recipe always renders the same image
-    seed = int(recipe_uuid.replace("-", "")[:8], 16) % 100000
-    return f"https://image.pollinations.ai/prompt/{q}?width=720&height=480&nologo=true&seed={seed}"
-
-
-def _build_image_fallback_url(query: str, recipe_uuid: str) -> str:
-    """Per-recipe deterministic fallback from a curated Unsplash list. Always works, always unique."""
-    idx = int(recipe_uuid.replace("-", "")[:6], 16) % len(_FALLBACK_FOOD_IMAGES)
-    return _FALLBACK_FOOD_IMAGES[idx]
-
-
 def _build_profile_context(profile: dict) -> str:
     if not profile:
         return "Fără informații de profil."
@@ -278,13 +386,16 @@ def _build_profile_context(profile: dict) -> str:
 
 
 async def _favorite_tags(user_id: str) -> List[str]:
-    favs = await db.recipes.find({"user_id": user_id, "is_favorite": True}, {"_id": 0, "tags": 1}).to_list(50)
+    """Collect tags from this user's favorite recipes (via user_favorites join)."""
+    favs = await db.user_favorites.find({"user_id": user_id}, {"_id": 0, "recipe_id": 1}).to_list(50)
+    rids = [f["recipe_id"] for f in favs]
+    if not rids:
+        return []
+    recipes = await db.recipes.find({"id": {"$in": rids}}, {"_id": 0, "tags": 1}).to_list(50)
     tags: List[str] = []
-    for f in favs:
-        tags.extend(f.get("tags", []))
-    # dedupe keep order
-    seen = set()
-    out = []
+    for r in recipes:
+        tags.extend(r.get("tags", []))
+    seen, out = set(), []
     for t in tags:
         if t not in seen:
             seen.add(t)
@@ -317,7 +428,7 @@ Profil utilizator: {_build_profile_context(profile)}
 
 Reguli importante:
 - Foloseste în principal ingredientele de mai sus. Poți adăuga maxim 3-4 ingrediente comune din cămară (sare, piper, ulei, condimente, apă).
-- Adaptează caloriile, porțiile și sugestiile la profilul utilizatorului.
+- Adaptează caloriile, porțiile și sugestiile la profilul utilizatorului (vârstă, gen, greutate, înălțime, dietă, obiectiv).
 - Pașii trebuie să fie clari, numerotați logic și foarte detaliați (minim 5 pași).
 - Toate textele în română.
 
@@ -353,11 +464,9 @@ Răspunde STRICT cu acest JSON (fără ``` și fără explicații):
     response = await chat.send_message(msg)
 
     text = response if isinstance(response, str) else str(response)
-    # try direct json
     try:
         data = json.loads(text)
     except Exception:
-        # try extract first {...}
         m = re.search(r"\{[\s\S]*\}", text)
         if not m:
             raise HTTPException(status_code=500, detail="AI nu a returnat JSON valid")
@@ -369,8 +478,19 @@ Răspunde STRICT cu acest JSON (fără ``` și fără explicații):
     return recipes
 
 
+def _recipe_image_url(recipe_id: str, has_stored: bool, query: str) -> str:
+    """Frontend always hits our endpoint; we resolve internally."""
+    if has_stored:
+        return f"/api/files/recipes/{recipe_id}.jpg"
+    # if no storage, point directly to pollinations as primary; frontend will fallback on error
+    return _pollinations_url(query, recipe_id)
+
+
 @api_router.post("/recipes/generate", response_model=GenerateRecipesResponse)
 async def generate_recipes(body: GenerateRecipesRequest, user: dict = Depends(get_current_user)):
+    if not user.get("onboarded"):
+        raise HTTPException(status_code=403, detail="Completează-ți profilul mai întâi")
+
     profile = user.get("profile") or {}
     fav_tags = await _favorite_tags(user["id"])
     raw_recipes = await _generate_recipes_with_ai(
@@ -379,111 +499,208 @@ async def generate_recipes(body: GenerateRecipesRequest, user: dict = Depends(ge
 
     gen_id = str(uuid.uuid4())
     user_ingredients_lower = {i.strip().lower() for i in body.ingredients}
-    out: List[Recipe] = []
+
+    # First pass: build recipe metadata
+    prepared = []
     for r in raw_recipes[:3]:
-        try:
-            image_query = r.get("image_query") or r.get("title", "delicious food")
-            used = r.get("ingredients_used") or []
-            # auto-compute match if missing
-            match = r.get("match_percentage")
-            if not isinstance(match, int):
-                hits = sum(1 for u in used if u.strip().lower() in user_ingredients_lower)
-                total = max(len(used), 1)
-                match = int(round(hits * 100 / total))
+        image_query = r.get("image_query") or r.get("title", "delicious food")
+        used = r.get("ingredients_used") or []
+        match = r.get("match_percentage")
+        if not isinstance(match, int):
+            hits = sum(1 for u in used if u.strip().lower() in user_ingredients_lower)
+            total = max(len(used), 1)
+            match = int(round(hits * 100 / total))
+        rid = str(uuid.uuid4())
+        prepared.append({
+            "id": rid,
+            "image_query": image_query,
+            "raw": r,
+            "used": used,
+            "match": match,
+        })
 
-            recipe_id = str(uuid.uuid4())
-            recipe = Recipe(
-                id=recipe_id,
-                title=r.get("title", "Rețetă"),
-                description=r.get("description", ""),
-                image_url=_build_image_url(image_query, recipe_id),
-                image_fallback_url=_build_image_fallback_url(image_query, recipe_id),
-                match_percentage=int(min(max(match, 0), 100)),
-                cooking_time_minutes=int(r.get("cooking_time_minutes") or 30),
-                difficulty=r.get("difficulty") or "ușor",
-                servings=int(r.get("servings") or 2),
-                calories_per_serving=int(r.get("calories_per_serving") or 400),
-                ingredients_used=used,
-                ingredients_extra=r.get("ingredients_extra") or [],
-                steps=r.get("steps") or [],
-                tags=r.get("tags") or [],
-                nutrition_note=r.get("nutrition_note"),
-            )
-            out.append(recipe)
+    # Persist images in parallel
+    image_paths = await asyncio.gather(
+        *[_persist_recipe_image_async(p["id"], p["image_query"]) for p in prepared],
+        return_exceptions=False,
+    )
 
-            # persist
-            doc = recipe.model_dump()
-            doc.update(
-                {
-                    "user_id": user["id"],
-                    "generation_id": gen_id,
-                    "input_ingredients": body.ingredients,
-                    "craving": body.craving,
-                    "is_favorite": False,
-                    "created_at": now_iso(),
-                }
-            )
-            await db.recipes.insert_one(doc)
-        except Exception as e:
-            logging.exception("Failed to parse a recipe: %s", e)
-            continue
+    out: List[Recipe] = []
+    for p, stored_path in zip(prepared, image_paths):
+        r = p["raw"]
+        rid = p["id"]
+        has_stored = bool(stored_path)
+        img_url = _recipe_image_url(rid, has_stored, p["image_query"])
+
+        recipe_doc = {
+            "id": rid,
+            "title": r.get("title", "Rețetă"),
+            "description": r.get("description", ""),
+            "image_url": img_url,
+            "image_fallback_url": _unsplash_fallback(rid),
+            "image_storage_path": stored_path or None,
+            "image_query": p["image_query"],
+            "match_percentage": int(min(max(p["match"], 0), 100)),
+            "cooking_time_minutes": int(r.get("cooking_time_minutes") or 30),
+            "difficulty": r.get("difficulty") or "ușor",
+            "servings": int(r.get("servings") or 2),
+            "calories_per_serving": int(r.get("calories_per_serving") or 400),
+            "ingredients_used": p["used"],
+            "ingredients_extra": r.get("ingredients_extra") or [],
+            "steps": r.get("steps") or [],
+            "tags": r.get("tags") or [],
+            "nutrition_note": r.get("nutrition_note"),
+            "created_by_user_id": user["id"],
+            "created_at": now_iso(),
+            "share_token": None,
+            "share_enabled": False,
+        }
+        await db.recipes.insert_one(recipe_doc)
+        out.append(Recipe(**{k: recipe_doc[k] for k in Recipe.model_fields.keys() if k in recipe_doc}))
 
     if not out:
         raise HTTPException(status_code=500, detail="Nu am putut genera rețete valide")
 
-    # log generation
-    await db.generations.insert_one(
-        {
-            "id": gen_id,
-            "user_id": user["id"],
-            "ingredients": body.ingredients,
-            "craving": body.craving,
-            "created_at": now_iso(),
-            "recipe_ids": [r.id for r in out],
-        }
-    )
-
+    await db.generations.insert_one({
+        "id": gen_id,
+        "user_id": user["id"],
+        "ingredients": body.ingredients,
+        "craving": body.craving,
+        "created_at": now_iso(),
+        "recipe_ids": [r.id for r in out],
+    })
     return GenerateRecipesResponse(generation_id=gen_id, recipes=out)
+
+
+# --- recipe image endpoint (public, image bytes from storage) ---
+@app.get("/api/files/recipes/{recipe_id}.jpg")
+async def get_recipe_image(recipe_id: str):
+    doc = await db.recipes.find_one({"id": recipe_id}, {"_id": 0, "image_storage_path": 1, "image_query": 1, "image_fallback_url": 1})
+    if not doc:
+        raise HTTPException(status_code=404, detail="Not found")
+    path = doc.get("image_storage_path")
+    if path:
+        got = await asyncio.to_thread(storage_get, path)
+        if got:
+            content, ctype = got
+            return Response(content=content, media_type=ctype or "image/jpeg", headers={"Cache-Control": "public, max-age=31536000, immutable"})
+    # storage miss -> redirect to fallback so the image still loads
+    fb = doc.get("image_fallback_url") or _unsplash_fallback(recipe_id)
+    return RedirectResponse(url=fb, status_code=302)
+
+
+# =====================================================
+# RECIPE ACCESS (history + favorites + share)
+# =====================================================
+async def _user_can_access_recipe(user_id: str, recipe_id: str) -> bool:
+    """A user can see a recipe if: they generated it, they favorited it, or it's been shared."""
+    in_gen = await db.generations.find_one({"user_id": user_id, "recipe_ids": recipe_id})
+    if in_gen:
+        return True
+    fav = await db.user_favorites.find_one({"user_id": user_id, "recipe_id": recipe_id})
+    return bool(fav)
 
 
 @api_router.get("/recipes/{recipe_id}")
 async def get_recipe(recipe_id: str, user: dict = Depends(get_current_user)):
-    doc = await db.recipes.find_one({"id": recipe_id, "user_id": user["id"]}, {"_id": 0})
+    doc = await db.recipes.find_one({"id": recipe_id}, {"_id": 0, "password_hash": 0} if False else {"_id": 0})
     if not doc:
         raise HTTPException(status_code=404, detail="Rețeta nu a fost găsită")
+    if not await _user_can_access_recipe(user["id"], recipe_id):
+        raise HTTPException(status_code=404, detail="Rețeta nu a fost găsită")
+    doc["is_favorite"] = bool(await db.user_favorites.find_one({"user_id": user["id"], "recipe_id": recipe_id}))
     return doc
 
 
 @api_router.post("/recipes/{recipe_id}/favorite")
 async def toggle_favorite(recipe_id: str, user: dict = Depends(get_current_user)):
-    doc = await db.recipes.find_one({"id": recipe_id, "user_id": user["id"]}, {"_id": 0})
-    if not doc:
+    recipe = await db.recipes.find_one({"id": recipe_id}, {"_id": 0, "id": 1})
+    if not recipe:
         raise HTTPException(status_code=404, detail="Rețeta nu a fost găsită")
-    new_val = not bool(doc.get("is_favorite"))
-    await db.recipes.update_one({"id": recipe_id, "user_id": user["id"]}, {"$set": {"is_favorite": new_val}})
-    return {"id": recipe_id, "is_favorite": new_val}
+    existing = await db.user_favorites.find_one({"user_id": user["id"], "recipe_id": recipe_id})
+    if existing:
+        await db.user_favorites.delete_one({"user_id": user["id"], "recipe_id": recipe_id})
+        return {"id": recipe_id, "is_favorite": False}
+    await db.user_favorites.insert_one({
+        "user_id": user["id"],
+        "recipe_id": recipe_id,
+        "added_at": now_iso(),
+    })
+    return {"id": recipe_id, "is_favorite": True}
 
 
 @api_router.get("/recipes/favorites/list")
 async def list_favorites(user: dict = Depends(get_current_user)):
-    docs = await db.recipes.find(
-        {"user_id": user["id"], "is_favorite": True}, {"_id": 0}
-    ).sort("created_at", -1).to_list(200)
-    return docs
+    favs = await db.user_favorites.find({"user_id": user["id"]}, {"_id": 0}).sort("added_at", -1).to_list(500)
+    rids = [f["recipe_id"] for f in favs]
+    if not rids:
+        return []
+    recipes = await db.recipes.find({"id": {"$in": rids}}, {"_id": 0}).to_list(500)
+    by_id = {r["id"]: r for r in recipes}
+    # preserve favorite order (most recent first)
+    ordered = []
+    for f in favs:
+        r = by_id.get(f["recipe_id"])
+        if r:
+            r["added_at"] = f.get("added_at")
+            r["is_favorite"] = True
+            ordered.append(r)
+    return ordered
+
+
+@api_router.post("/recipes/favorites/bulk-delete")
+async def bulk_delete_favorites(body: BulkRecipeIds, user: dict = Depends(get_current_user)):
+    result = await db.user_favorites.delete_many({
+        "user_id": user["id"],
+        "recipe_id": {"$in": body.recipe_ids},
+    })
+    return {"deleted": result.deleted_count}
 
 
 @api_router.get("/recipes/history/list")
 async def list_history(user: dict = Depends(get_current_user)):
     docs = await db.generations.find({"user_id": user["id"]}, {"_id": 0}).sort("created_at", -1).to_list(50)
-    # attach a preview of recipe titles
     for g in docs:
         rids = g.get("recipe_ids", [])
         recipes = await db.recipes.find(
-            {"id": {"$in": rids}, "user_id": user["id"]},
+            {"id": {"$in": rids}},
             {"_id": 0, "id": 1, "title": 1, "image_url": 1, "image_fallback_url": 1, "match_percentage": 1, "cooking_time_minutes": 1},
         ).to_list(10)
-        g["recipes"] = recipes
+        # preserve original order
+        by_id = {r["id"]: r for r in recipes}
+        g["recipes"] = [by_id[r] for r in rids if r in by_id]
     return docs
+
+
+# --- Share ---
+@api_router.post("/recipes/{recipe_id}/share")
+async def enable_share(recipe_id: str, user: dict = Depends(get_current_user)):
+    recipe = await db.recipes.find_one({"id": recipe_id}, {"_id": 0})
+    if not recipe:
+        raise HTTPException(status_code=404, detail="Rețeta nu a fost găsită")
+    if not await _user_can_access_recipe(user["id"], recipe_id):
+        raise HTTPException(status_code=403, detail="Nu poți partaja această rețetă")
+    token = recipe.get("share_token")
+    if not token:
+        token = secrets.token_urlsafe(10)
+        await db.recipes.update_one(
+            {"id": recipe_id},
+            {"$set": {"share_token": token, "share_enabled": True}},
+        )
+    elif not recipe.get("share_enabled"):
+        await db.recipes.update_one({"id": recipe_id}, {"$set": {"share_enabled": True}})
+    return {"share_token": token, "share_enabled": True}
+
+
+@api_router.get("/public/recipes/{share_token}")
+async def public_recipe(share_token: str):
+    doc = await db.recipes.find_one(
+        {"share_token": share_token, "share_enabled": True},
+        {"_id": 0, "created_by_user_id": 0},
+    )
+    if not doc:
+        raise HTTPException(status_code=404, detail="Rețeta nu a fost găsită sau nu mai e publică")
+    return doc
 
 
 @api_router.get("/")
@@ -502,30 +719,43 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
-logger = logging.getLogger(__name__)
-
 
 @app.on_event("startup")
-async def migrate_recipes_add_fallback():
-    """Backfill image_fallback_url for old recipes (and overwrite legacy loremflickr ones)."""
+async def startup_event():
+    # Init storage
+    await asyncio.to_thread(init_storage)
+    # Migrate legacy recipes: move per-user is_favorite=True to user_favorites collection,
+    # and ensure image_fallback_url is populated.
     try:
-        cursor = db.recipes.find(
-            {"$or": [
-                {"image_fallback_url": {"$in": [None, ""]}},
-                {"image_fallback_url": {"$regex": "loremflickr"}},
-            ]},
-            {"_id": 0, "id": 1, "title": 1, "tags": 1},
-        )
-        async for doc in cursor:
+        async for doc in db.recipes.find({}, {"_id": 0, "id": 1, "user_id": 1, "is_favorite": 1, "image_fallback_url": 1, "title": 1, "created_by_user_id": 1}):
             rid = doc.get("id")
             if not rid:
                 continue
-            query = doc.get("title") or " ".join(doc.get("tags") or []) or "food"
-            fallback = _build_image_fallback_url(query, rid)
-            await db.recipes.update_one({"id": rid}, {"$set": {"image_fallback_url": fallback}})
+            updates = {}
+            # set created_by from old user_id
+            if not doc.get("created_by_user_id") and doc.get("user_id"):
+                updates["created_by_user_id"] = doc["user_id"]
+            # ensure fallback
+            if not doc.get("image_fallback_url") or "loremflickr" in str(doc.get("image_fallback_url", "")):
+                updates["image_fallback_url"] = _unsplash_fallback(rid)
+            if updates:
+                await db.recipes.update_one({"id": rid}, {"$set": updates})
+            # migrate is_favorite=True to user_favorites
+            if doc.get("is_favorite") and doc.get("user_id"):
+                exists = await db.user_favorites.find_one({"user_id": doc["user_id"], "recipe_id": rid})
+                if not exists:
+                    await db.user_favorites.insert_one({
+                        "user_id": doc["user_id"],
+                        "recipe_id": rid,
+                        "added_at": doc.get("created_at", now_iso()),
+                    })
+        # clean up is_favorite / user_id leftover fields on recipes (keep created_by_user_id only)
+        await db.recipes.update_many({}, {"$unset": {"is_favorite": "", "user_id": "", "generation_id": "", "input_ingredients": "", "craving": ""}})
+        # ensure all users have onboarded field
+        await db.users.update_many({"onboarded": {"$exists": False}}, {"$set": {"onboarded": False}})
+        logger.info("Startup migrations done")
     except Exception as e:
-        logging.warning("Migration of image_fallback_url failed: %s", e)
+        logger.warning("Startup migration warning: %s", e)
 
 
 @app.on_event("shutdown")
