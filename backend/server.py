@@ -22,7 +22,111 @@ import bcrypt
 import jwt
 import requests
 
-from emergentintegrations.llm.chat import LlmChat, UserMessage, ImageContent
+
+# =====================================================
+# GEMINI CHAT SHIM (inlocuieste emergentintegrations)
+# Apelurile LlmChat / UserMessage / ImageContent din restul fisierului
+# raman neschimbate, dar merg prin API-ul Google Gemini cu cheia ta
+# (variabila de mediu GEMINI_API_KEY).
+# =====================================================
+GEMINI_MODELS = [
+    m.strip()
+    for m in os.environ.get(
+        "GEMINI_MODELS", "gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-3.5-flash"
+    ).split(",")
+    if m.strip()
+]
+
+
+class ChatError(Exception):
+    pass
+
+
+def _guess_mime(b64: str) -> str:
+    if b64.startswith("iVBOR"):
+        return "image/png"
+    if b64.startswith("UklGR"):
+        return "image/webp"
+    if b64.startswith("R0lGOD"):
+        return "image/gif"
+    return "image/jpeg"
+
+
+class ImageContent:
+    def __init__(self, image_base64: str):
+        self.image_base64 = image_base64
+        self.mime_type = _guess_mime(image_base64)
+
+
+class UserMessage:
+    def __init__(self, text: str, file_contents=None):
+        self.text = text
+        self.file_contents = file_contents or []
+
+
+class LlmChat:
+    def __init__(self, api_key=None, session_id=None, system_message=""):
+        self.system_message = system_message or ""
+
+    def with_model(self, *args, **kwargs):
+        # modelul real se alege din GEMINI_MODELS
+        return self
+
+    async def send_message(self, msg):
+        return await asyncio.to_thread(self._send_sync, msg)
+
+    def _send_sync(self, msg) -> str:
+        log = logging.getLogger("gemini")
+        key = os.environ.get("GEMINI_API_KEY", "")
+        if not key:
+            raise ChatError("Lipseste variabila GEMINI_API_KEY")
+
+        parts = [{"text": msg.text}]
+        for f in msg.file_contents:
+            parts.append({"inline_data": {"mime_type": f.mime_type, "data": f.image_base64}})
+        body = {
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": {"temperature": 0.8, "maxOutputTokens": 8192},
+        }
+        if self.system_message:
+            body["system_instruction"] = {"parts": [{"text": self.system_message}]}
+
+        last_err = "nicio incercare"
+        for model in GEMINI_MODELS:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            try:
+                resp = requests.post(
+                    url,
+                    headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+                    json=body,
+                    timeout=90,
+                )
+            except requests.RequestException as e:
+                last_err = f"{model}: {e}"
+                log.warning("Gemini request failed: %s", last_err)
+                continue
+
+            if resp.status_code == 200:
+                data = resp.json()
+                cands = data.get("candidates") or []
+                texts = []
+                if cands:
+                    for p in (cands[0].get("content") or {}).get("parts") or []:
+                        if p.get("text") and not p.get("thought"):
+                            texts.append(p["text"])
+                text = "".join(texts).strip()
+                if text:
+                    return text
+                last_err = f"{model}: raspuns gol"
+                log.warning("Gemini empty response: %s", last_err)
+                continue
+
+            last_err = f"{model}: HTTP {resp.status_code} {resp.text[:300]}"
+            log.warning("Gemini error: %s", last_err)
+            if resp.status_code in (400, 401, 403):
+                break  # cheie invalida / acces refuzat: alt model nu ajuta
+        raise ChatError(f"Gemini a esuat: {last_err}")
+
 from io import BytesIO
 from PIL import Image, ImageDraw, ImageFont
 import base64
@@ -40,7 +144,7 @@ db = client[os.environ["DB_NAME"]]
 JWT_SECRET = os.environ["JWT_SECRET"]
 JWT_ALG = "HS256"
 JWT_EXP_DAYS = 30
-EMERGENT_LLM_KEY = os.environ["EMERGENT_LLM_KEY"]
+EMERGENT_LLM_KEY = os.environ.get("EMERGENT_LLM_KEY", "")  # folosita doar pentru object storage (optional)
 APP_NAME = "cookitup"
 STORAGE_URL = "https://integrations.emergentagent.com/objstore/api/v1/storage"
 
