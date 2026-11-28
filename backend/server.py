@@ -452,13 +452,67 @@ def _download_image(url: str, timeout: int = 25) -> Optional[bytes]:
     return None
 
 
+_IMAGE_URL_CACHE: dict = {}
+
+
+def _pexels_image_url(query: str, recipe_id: str) -> Optional[str]:
+    """Cauta o poza reala care se potriveste cu reteta pe Pexels (necesita PEXELS_API_KEY)."""
+    key = os.environ.get("PEXELS_API_KEY", "")
+    if not key or not query:
+        return None
+    words = query.split()
+    attempts = [query]
+    if len(words) > 3:
+        attempts.append(" ".join(words[:3]))
+    for q in attempts:
+        try:
+            r = requests.get(
+                "https://api.pexels.com/v1/search",
+                params={"query": q, "per_page": 8, "orientation": "landscape"},
+                headers={"Authorization": key},
+                timeout=10,
+            )
+            if r.status_code != 200:
+                logger.warning("Pexels HTTP %s: %s", r.status_code, r.text[:200])
+                continue
+            photos = r.json().get("photos") or []
+            if photos:
+                pick = photos[int(uuid.UUID(recipe_id).int % len(photos))] if _is_uuid(recipe_id) else photos[0]
+                src = pick.get("src") or {}
+                url = src.get("large") or src.get("medium") or src.get("original")
+                if url:
+                    return url
+        except Exception as e:
+            logger.warning("Pexels lookup failed: %s", e)
+    return None
+
+
+def _is_uuid(value: str) -> bool:
+    try:
+        uuid.UUID(str(value))
+        return True
+    except Exception:
+        return False
+
+
+def _find_food_image_url(query: str, recipe_id: str) -> str:
+    """Poza potrivita de pe Pexels, iar daca nu exista cheie / nu gaseste nimic, o poza generica de mancare."""
+    cached = _IMAGE_URL_CACHE.get(recipe_id)
+    if cached:
+        return cached
+    url = _pexels_image_url(query, recipe_id) or _unsplash_fallback(recipe_id)
+    if len(_IMAGE_URL_CACHE) > 2000:
+        _IMAGE_URL_CACHE.clear()
+    _IMAGE_URL_CACHE[recipe_id] = url
+    return url
+
+
 def _persist_recipe_image(recipe_id: str, query: str) -> str:
-    """Download from pollinations (or fallback) and save to object storage. Returns canonical image_url path."""
+    """Download a matching food photo (Pexels, or generic fallback) and save to object storage. Returns canonical image_url path."""
     storage_path = f"{APP_NAME}/recipes/{recipe_id}.jpg"
-    # try pollinations first
-    data = _download_image(_pollinations_url(query, recipe_id), timeout=30)
+    data = _download_image(_find_food_image_url(query, recipe_id), timeout=20)
     if not data:
-        # try unsplash fallback
+        # generic fallback
         data = _download_image(_unsplash_fallback(recipe_id), timeout=15)
     if data:
         result = storage_put(storage_path, data, "image/jpeg")
@@ -697,9 +751,10 @@ async def get_recipe_image(recipe_id: str):
                 headers={"Cache-Control": "public, max-age=31536000, immutable"},
             )
     # Storage not ready yet (background task pending) or upload failed.
-    # Redirect to pollinations.ai (live, deterministic per recipe). Frontend onError still falls back to image_fallback_url.
+    # Redirect to a matching food photo (Pexels) or a generic one. Frontend onError still falls back to image_fallback_url.
     query = doc.get("image_query") or doc.get("title") or "food"
-    return RedirectResponse(url=_pollinations_url(query, recipe_id), status_code=302)
+    url = await asyncio.to_thread(_find_food_image_url, query, recipe_id)
+    return RedirectResponse(url=url, status_code=302)
 
 
 # =====================================================
